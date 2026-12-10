@@ -1,0 +1,33 @@
+// 実験 1 のポリシー。エージェントは api.github.com にだけ届く。ほかの宛先は、規則がないので拒否される。
+
+@id("github_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "api.github.com" && context.input.port == 443 };
+
+@id("github_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.github.com" };
+
+// IMDS（実行ロールの資格情報を配る口）と、リンクローカルのアドレスを拒む。gekko_15 の規則を写した。
+@id("aws_metadata_addresses")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  (context.input has ip4 && context.input.ip4 == "169.254.169.254") ||
+  (context.input has ip6 && context.input.ip6 == "fd00:ec2::254")
+};
+
+@id("aws_metadata_hosts")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  context.input.host == "169.254.169.254" ||
+  context.input.host == "instance-data" ||
+  context.input.host == "instance-data.ec2.internal"
+};
+
+@id("link_local_v4")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input has ip4 && context.input.ip4 like "169.254.*" };
+
+@id("link_local_hosts")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host like "169.254.*" };

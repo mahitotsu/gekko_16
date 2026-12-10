@@ -88,6 +88,14 @@ Claude Code の VS Code 拡張（チャット欄と差分の表示）を、Box �
 
 PoC で確かめ、成り立たなければターミナルで使う。拡張を、`claudeProcessWrapper` を設定しないまま使わせてはならない。本体が Box の外で動き、ポリシーも認証情報の隠し方も効かなくなるからである。
 
+拡張は、認証情報がないと判断すると、サインインの画面とリンクを出す。これを避けるため、次の 3 つを組み合わせる。
+
+- **画面を出さない:** イメージの VS Code の設定に、`claudeCode.disableLoginPrompt: true` を入れる（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。
+- **認証は環境変数で渡す:** ラッパーが、選んだ契約に応じて `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_USE_BEDROCK=1` のどれかを Box の中に入れる。値は偽のもので、本物はゲートウェイが付ける（[5-5](#5-5-推論の契約はclaude-code-が対応するものから選べる)）。
+- **ログインを完了させない:** ログインの画面のドメインは、Box の許可リストにも DNS Firewall にも入れない。設定を外してリンクを押しても、本物の資格情報は MicroVM に入らない。
+
+ただし、`disableLoginPrompt` は、文書上はサードパーティのプロバイダー（Bedrock など）向けの設定である。claude.ai のプランのトークンを環境変数で渡したときに、拡張が画面を出さずに動くかは、PoC で確かめる。動かない場合、claude.ai のプランの利用者は、ターミナルで使う。
+
 ### 5-4. エージェントの通信は、Box のゲートウェイで 1 件ずつ判定する
 Box は、エージェントを Linux の名前空間と seccomp で囲む。外への通信は、Box のゲートウェイを通る。ゲートウェイは、`box.toml`（Box の設定ファイル）の `[egress.*]` に書いた宛先と、ポリシー（Dogwood という言語で書く `policy.dw`）に照らして、通信を 1 件ずつ許可・拒否する（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。ポリシーは既定で拒否で、`forbid` が `permit` に勝つ（[policy](https://github.com/strands-agents/box/blob/main/docs/user/policy.md)）。
 
@@ -99,9 +107,9 @@ Box は、エージェントを Linux の名前空間と seccomp で囲む。外
 | 移行 | 試行中は `log_only` で判定だけを記録し、誤検知を減らしてから `enforce` に切り替える |
 | そろえ方 | プロファイルと pack（Box の設定とポリシーをまとめた部品）を Git で管理し、MicroVM のイメージに焼き込む |
 
-IMDS を禁じるのは、MicroVM の実行ロールの資格情報が、IMDS で MicroVM の中に見える見込みだからである（推定。AWS の Lambda MicroVMs ガイドの IAM の節による。開発者ガイドの該当ページは未確認）。Box の外のゲートウェイはこの資格情報で Bedrock に署名し、Box の中のエージェントからは IMDS を塞ぐ。gekko_15（社内の過去の試作。AgentCore Runtime と Box でエージェントを動かした）でも、同じ形（`aws-metadata-block.dw`）で塞いだ。
+IMDS を禁じるのは、MicroVM の実行ロールの一時的な資格情報が、IMDSv2 で MicroVM の中に見えるからである（[実験の記録](findings.md)）。Box の外のゲートウェイはこの資格情報で Bedrock に署名し、Box の中のエージェントからは IMDS を塞ぐ。gekko_15（社内の過去の試作。AgentCore Runtime と Box でエージェントを動かした）でも、同じ形（`aws-metadata-block.dw`）で塞いだ。
 
-Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定ではインターネットへ自由に出られる。VPC_EGRESS コネクタで自分の VPC に通す。NAT ゲートウェイは置かず、コネクタに AWS 管理の公開 IPv4 アドレスを付けて外に出す（`ElasticIpConfiguration: ServiceManaged`。AWS の Lambda MicroVMs ガイドによる）。そのうえで、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにする（[DNS Firewall](https://docs.aws.amazon.com/vpc/latest/userguide/resolver-dns-firewall.html)）。コネクタのセキュリティグループでは、受信のルールを置かず、出口のポートを 443 と、EFS への 2049 に絞る。Box の判定を通らない経路（VS Code の拡張、人が打つコマンド）でも、名前解決を経る通信はこれで止まる。DNS Firewall が MicroVM の名前解決に効くかは未確認で、PoC で確かめる。
+Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定ではインターネットへ自由に出られる。VPC_EGRESS コネクタで自分の VPC に通す。NAT ゲートウェイは置かず、コネクタに AWS 管理の公開 IPv4 アドレスを付けて外に出す（`ElasticIpConfiguration: ServiceManaged`。AWS の Lambda MicroVMs ガイドによる）。そのうえで、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにする（[DNS Firewall](https://docs.aws.amazon.com/vpc/latest/userguide/resolver-dns-firewall.html)）。DNS Firewall は、MicroVM の名前解決に効いた（[実験の記録](findings.md)）。コネクタのセキュリティグループでは、受信のルールを置かず、出口のポートを 443 と、EFS への 2049 に絞る。Box の判定を通らない経路（VS Code の拡張、人が打つコマンド）でも、名前解決を経る通信はこれで止まる。
 
 ### 5-5. 推論の契約は、Claude Code が対応するものから選べる
 推論の契約は、プロジェクトや開発者が、Claude Code が対応するものから選べるようにする。基準は、VS Code の Claude Code 拡張でも選べる契約である（[認証](https://code.claude.com/docs/en/authentication)、[VS Code](https://code.claude.com/docs/en/vs-code)）。どれを選んでも、エージェントは同じ Box の中で動き、同じポリシーで判定される。
@@ -116,7 +124,13 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 
 認証情報の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが外へ出る要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。gekko_15 では、claude.ai のトークンをこの形で渡し、Box の中の値が本物と違うことを確かめた。Box には、claude.ai のプランで推論する pack（`@box/claude-subscription`）がある。
 
-このため、Box の中で `/login` をしない。`/login` は Box の中に本物の資格情報を書き、エージェントが読めてしまうからである。トークンや API キーは、開発者が自分の PC で発行し、自分専用の Parameter Store の暗号化パラメータに置く。MicroVM は起動したときに、利用者ごとの実行ロールでこれを読み、Box のゲートウェイに渡す。他人のパラメータは、IAM で読めない。
+このため、Box の中で `/login` をしない。`/login` は Box の中に本物の資格情報を書き、エージェントが読めてしまうからである。トークンや API キーは、開発者が自分の PC で発行し、自分専用の Parameter Store の暗号化パラメータに置く。手順は次のとおり。
+
+1. **発行する:** claude.ai のプランは、PC のターミナルで `claude setup-token` を実行する。Anthropic API は、Claude Console の画面で API キーを作る。
+2. **格納する:** 接続用プロキシの格納のコマンドに、画面に表示しない入力で渡す。コマンドは、接続用プロキシと同じ SSO の資格情報で、本人のパス（例: `/gekko16/users/<利用者>/claude-oauth-token`）に SecureString として書く。`aws ssm put-parameter --value` に直接書くと、シェルの履歴とプロセスの一覧に値が残るため、使わない。
+3. **読む:** MicroVM は、run と resume の合図のときに、利用者ごとの実行ロールでこれを読み、Box のゲートウェイに渡す。イメージのビルドのときには読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
+
+書けるのは本人のパスだけにする。IAM Identity Center の権限セットで、`PutParameter` を `${aws:PrincipalTag/userName}` を含むパスに限る。読む側の実行ロールも、本人のパスに限る。他人のパラメータは、書けず読めない。トークンを更新するときは、同じコマンドで上書きする。
 
 使える契約は、Claude Code の管理設定 `allowedProviders` で、プロジェクトが認める推論先だけに絞れる（v2.1.285 以降）。管理設定は、MicroVM のイメージに焼き込む。claude.ai のプランは、個人向けの Pro と Max も、組織向けの Team と Enterprise も使えるようにする。PoC での検証を、手元にある個人のプランで始められるようにするためである。本番で組織の契約に限りたい場合は、管理設定の `forceLoginOrgUUID` で、指定した組織のプランに限れる（[認証](https://code.claude.com/docs/en/authentication)）。Claude Code の文書は、チームには Team か Enterprise を勧めている。
 
@@ -130,7 +144,7 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 | CloudTrail | MicroVM の起動、トークンの発行、AWS API の呼び出し | IAM Identity Center の利用者（推定） |
 | Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール | 利用者名を入れたログストリーム |
 | Bedrock の呼び出しログ（Bedrock を選んだ場合） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
-| DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 送信元から MicroVM へ（推定） |
+| DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 結び付かない。送信元はコネクタの ENI の IP で、コネクタを共有する MicroVM で同じになる（[実験の記録](findings.md)） |
 
 起動とトークンの発行が CloudTrail に残るのは、Lambda の API の呼び出しが CloudTrail に残ることからの推定である。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。gekko_15 でも、この形で送った。
 
@@ -139,7 +153,7 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 MicroVM の中に残る Box の記録は、改ざん防止の監査ログではないと、Box の文書自身が書いている（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)）。このため、外へすぐ送る。
 
 ### 5-7. 作業ディレクトリは、利用者ごとの EFS に置き、8 時間を超えて残す
-MicroVM は最長 8 時間で破棄され、Lambda MicroVMs には、それを超えて残る保存領域を付ける機能がない。そこで、作業ディレクトリを Amazon EFS に置き、MicroVM の中からマウントする。Lambda MicroVMs の文書は、追加の OS 権限を付けたイメージなら、EFS をマウントできるとしている（AWS の Lambda MicroVMs ガイドによる）。
+MicroVM は最長 8 時間で破棄され、Lambda MicroVMs には、それを超えて残る保存領域を付ける機能がない。そこで、作業ディレクトリを Amazon EFS に置き、MicroVM の中からマウントする。追加の OS 権限 `ALL` を付けたイメージで、IAM 認証と TLS でマウントでき、一時停止と再開、作り直しをまたいで内容が残った。権限を付けないイメージでは、マウントできなかった（[実験の記録](findings.md)）。
 
 EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る口がなく、入口はサブネットに置くマウントターゲット（私設 IP を持つ ENI）だけである（[EFS](https://docs.aws.amazon.com/efs/latest/ug/accessing-fs.html)）。MicroVM は VPC_EGRESS コネクタで VPC に入り、マウントターゲットへ NFS（TCP 2049）で接続する。公開 IP とインターネットゲートウェイは通らない。
 
@@ -149,15 +163,15 @@ EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る
 | 認可 | ファイルシステムポリシーで IAM 認可と TLS を必須にする。実行ロールには、本人のアクセスポイントだけをマウントする権限を与える |
 | マウント | Box の外で、起動と再開のときに、efs-utils の IAM 認証で行う。資格情報は実行ロールのものを使う |
 | Box との関係 | Box には、EFS 上のプロジェクトのディレクトリだけを見せる |
+| 置かないもの | HOME、Claude Code の設定（`CLAUDE_CONFIG_DIR`）、Box の状態のディレクトリ（`box_dir`）、git の認証情報は、MicroVM のローカルに置く。`box_dir` には Box が中継に使う CA の秘密鍵がある。EFS に置くと、8 時間を超えて残り、バックアップにも入る |
 | 名前解決 | DNS Firewall の許可リストに、ファイルシステムの名前（`fs-….efs.<リージョン>.amazonaws.com`）を加える |
 
 残るのは作業ディレクトリだけで、環境そのものはイメージから毎回作り直す。ツールを足したいときは、各自の領域に入れず、イメージに入れて版を上げる。これで、イミュータブルな環境と、残る作業を分けられる。
 
-ただし、次の 3 点は文書で確かめられず、PoC で確かめる。
+残る懸念は 2 つある。
 
-- NFS の通信が、VPC_EGRESS コネクタを通るか。
-- 一時停止と再開をまたいで、マウントが切れないか。切れる場合は、再開の合図（`resume` フック）でマウントし直す。
-- 追加の OS 権限は `ALL` しか選べないため、MicroVM の中のコンテナの制限が広く緩む。利用者どうしは VM で隔てられたままだが、Box の外側の守りは薄くなる。
+- **補助プロセスが動かない:** efs-utils の watchdog は、コンテナに systemd がないため起動しない。watchdog は TLS の接続を見張り、証明書を更新する。8 時間に近い利用でマウントが続くかは、PoC で確かめる。
+- **権限が広い:** 追加の OS 権限は `ALL` しか選べず、MicroVM の中のコンテナの制限が広く緩む。利用者どうしは VM で隔てられたままだが、Box の外側の守りは薄くなる。Box もこの権限を要するので（[8 節](#8-リスクと対策)）、EFS のために新たに緩めるものはない。
 
 ## 6. 代替案とトレードオフ
 | 論点 | 採る案 | 退けた案 | 退けた理由 | 採る案の欠点 |
@@ -198,9 +212,9 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 ## 8. リスクと対策
 | リスク | 影響 | 対策 |
 |---|---|---|
-| Box が MicroVM の中で動かない。Box の文書に Lambda MicroVM の節はあるが、試した構成には挙がっていない（[Box のクラウド配置](https://github.com/strands-agents/box/blob/main/docs/user/cloud-deployments.md)） | この方式が成り立たない | PoC の最初に確かめる。動かなければ EC2 の 1 人 1 台に切り替える |
+| Lambda MicroVMs の仕様が変わり、`ALL` の MicroVM でも Box が動かなくなる | この方式が成り立たない | 基盤イメージの版を固定し、更新のたびにプローブ（`probes/box-microvm/`）で確かめる。動かなければ EC2 の 1 人 1 台に切り替える |
 | Box の仕様が変わる（プレビュー版） | 設定やポリシーが動かなくなる | 版を固定し、更新はイメージの作り直しで行う |
-| EFS のマウントに、追加の OS 権限（`ALL`）が要る。Box の名前空間にも要る見込み（推定） | MicroVM の中の制限が緩む | 利用者どうしは VM で隔てられたまま。エージェントは Box の中に閉じ、マウントは Box の外で行う |
+| Box と EFS のマウントに、追加の OS 権限（`ALL`）が要る。権限なしでは、Box は `/proc` を作れず起動しない（[実験の記録](findings.md)） | MicroVM の中の制限が緩む | 利用者どうしは VM で隔てられたまま。エージェントは Box の中に閉じ、マウントは Box の外で行う |
 | Box の中でポートを開けない | 開発サーバーを Box の中で動かせない | 画面を確かめる作業は、Box の外で人が行う（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)） |
 | エージェント自身のファイル操作は、ポリシーの判定外 | 見せたディレクトリの中は読み書きされる | プロジェクトのディレクトリだけを見せ、`.env` や鍵を置かない |
 | 社内の独自 CA を足せない（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)） | 社内の CA で署名したホストに、Box の中から届かない | Box の外で取得したものをエージェントに渡す。gekko_15 でも、この形をとった |
@@ -208,14 +222,15 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | 判定記録の送信の失敗 | 再送されず、記録が失われる（[テレメトリ](https://github.com/strands-agents/box/blob/main/docs/user/telemetry.md)） | 書き込みの失敗を、Box の出力で監視する |
 | MicroVM の寿命（最長 8 時間） | EFS の外に置いたものが消える | 作業ディレクトリを EFS に置く。EFS がマウントできなければ、こまめに GitHub に push する運用に戻る |
 | 公開 IP を持つ ENI | インターネットから届くアドレスを持つ | セキュリティグループに受信のルールを置かない |
+| DNS のログから利用者を辿れない | 名前解決の記録が、利用者に結び付かない | 利用者は、Box の判定記録と CloudTrail で辿る。DNS でも辿る必要があれば、利用者ごとにコネクタを分ける（公開 IP も利用者ごとに要る） |
 | 1 つの AZ の障害 | 外に出られなくなる | PoC は 1 つの AZ で始め、本番で 2 つに増やすかを決める |
 | VS Code のライセンス | 公式版を使えない | code-server に切り替えられるようにしておく |
 
 ## 9. 移行と展開
 新しく作るため、既存からの移行はない。展開は、次の順に進める。
 
-1. Box が Lambda MicroVM の中で動くことと、必要な最小の OS 権限を確かめる。動かなければ、EC2 の 1 人 1 台に切り替える。
-2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせるか、IMDS の見え方、Box の中から GitHub に push できることも確かめる。EFS をマウントでき、一時停止と再開をまたいで残ることも確かめる。
+1. Box と EFS が Lambda MicroVM の中で動くことを確かめる。`ALL` の権限で動くことを確かめた（[実験の記録](findings.md)）。
+2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせるか、拡張がログインの画面を出さないか、Box の中から GitHub に push できることも確かめる。
 3. Box のポリシーを `log_only` で動かし、許可リストを固める。
 4. 許可しない宛先への通信が止まること、4 つのログから利用者を辿れることを試験する。
 5. VS Code Server のライセンスを法務に確かめ、UI を決める。
@@ -226,11 +241,10 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 ## 10. 未決事項
 - **この設計の承認までに:** PoC の期間（2〜4 週間の見込み。推定）と、PoC に参加するプロジェクト。
 - **実装の間に:**
-  - Box が MicroVM で動くか、必要な OS 権限
-  - VS Code 拡張を Box の中で動かせるか
+  - VS Code 拡張を Box の中で動かせるか。claude.ai のプランで、ログインの画面を出さずに動くか
   - `code serve-web` の認証と、本体の取得
-  - IMDS の見え方、DNS Firewall の効き方
-  - 利用者ごとに実行ロールを絞る IAM の条件
-  - EFS の NFS がコネクタを通るか、一時停止と再開でマウントが続くか
-  - CloudTrail と DNS Firewall のログから利用者を辿れるか
+  - 利用者ごとに実行ロールを絞る IAM の条件と、Identity Center のタグの渡し方
+  - EFS の watchdog なしで、8 時間に近い利用でマウントが続くか
+  - CloudTrail のログから利用者を辿れるか
+  - SecureString の値が CloudTrail に出ないか
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。
