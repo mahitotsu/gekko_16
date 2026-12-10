@@ -1,0 +1,58 @@
+# 実験 4 の作業環境。1 人 1 台の Lambda MicroVM で、ブラウザ版の VS Code（code serve-web）を動かし、
+# Claude Code は Strands Box の中で動かす。外部の取得物は versions.env の SHA-256 で照らし合わせる。
+FROM public.ecr.aws/lambda/microvms:al2023-minimal
+
+RUN dnf install -y python3 tar gzip util-linux shadow-utils findutils procps-ng \
+        amazon-efs-utils git awscli-2 libstdc++ \
+    && dnf clean all \
+    && sed -i 's/^#region = us-east-1/region = ap-northeast-1/' /etc/amazon/efs/efs-utils.conf \
+    && grep -q '^region = ap-northeast-1' /etc/amazon/efs/efs-utils.conf \
+    && test "$(uname -m)" = aarch64
+
+COPY versions.env /opt/gekko16/versions.env
+
+# Box CLI（box、Box Core の 2 つの補助、resources）
+RUN . /opt/gekko16/versions.env \
+    && curl -fsSL --retry 3 -o /tmp/box-cli.tar.gz "$BOX_CLI_URL" \
+    && echo "$BOX_CLI_SHA256  /tmp/box-cli.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/box-cli && tar -xzf /tmp/box-cli.tar.gz -C /opt/box-cli --no-same-owner \
+    && rm /tmp/box-cli.tar.gz \
+    && /opt/box-cli/box --version
+
+# VS Code CLI
+RUN . /opt/gekko16/versions.env \
+    && curl -fsSL --retry 3 -o /tmp/vscode-cli.tar.gz "$VSCODE_CLI_URL" \
+    && echo "$VSCODE_CLI_SHA256  /tmp/vscode-cli.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/vscode && tar -xzf /tmp/vscode-cli.tar.gz -C /opt/vscode --no-same-owner \
+    && rm /tmp/vscode-cli.tar.gz \
+    && /opt/vscode/code --version
+
+# Claude Code の拡張（VSIX）と、その中の本体。本体は Box の中で動かす
+COPY build/extract-claude.py /opt/gekko16/build/extract-claude.py
+RUN . /opt/gekko16/versions.env \
+    && curl -fsSL --retry 3 -o /tmp/claude-code.vsix.gz "$CLAUDE_CODE_VSIX_URL" \
+    && echo "$CLAUDE_CODE_VSIX_SHA256  /tmp/claude-code.vsix.gz" | sha256sum -c - \
+    && mkdir -p /opt/gekko16/vsix /opt/gekko16/claude \
+    && gzip -dc /tmp/claude-code.vsix.gz > /opt/gekko16/vsix/claude-code.vsix \
+    && rm /tmp/claude-code.vsix.gz \
+    && python3 -I /opt/gekko16/build/extract-claude.py /opt/gekko16/vsix/claude-code.vsix /opt/gekko16/claude/claude "$CLAUDE_CODE_VERSION" \
+    && /opt/gekko16/claude/claude --version
+
+# 利用者。EFS のアクセスポイントの uid と gid に合わせる。HOME はローカルに置く（EFS に置かない）
+RUN useradd -m -u 1000 dev \
+    && mkdir -p /workspace /etc/gekko16 \
+    && chown dev:dev /workspace
+
+COPY box/ /opt/gekko16/box/
+COPY bin/box-claude /opt/gekko16/bin/box-claude
+COPY launcher.py /opt/gekko16/launcher.py
+COPY build/prefetch-vscode.sh /opt/gekko16/build/prefetch-vscode.sh
+COPY vscode/machine-settings.json /opt/gekko16/vscode/machine-settings.json
+RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/build/prefetch-vscode.sh \
+    && chmod -R go-w /opt/gekko16
+
+# VS Code のサーバーを取得し、拡張を入れる。実行中は Microsoft のドメインに届かないので、ここで済ませる
+RUN /opt/gekko16/build/prefetch-vscode.sh
+
+EXPOSE 8000 9000
+CMD ["python3", "-I", "/opt/gekko16/launcher.py"]

@@ -1,0 +1,45 @@
+#!/usr/bin/bash
+# Claude Code を Box の中で動かすラッパー。
+# - VS Code の拡張は claudeCode.claudeProcessWrapper として、1 つ目の引数に自分の本体のパスを渡してくる。
+#   それは捨て、Box のプロファイルが指す本体（拡張と同じ版）を使う。
+# - ターミナルからは、`box-claude -p "こんにちは"` のように Claude Code の引数だけを渡して使う。
+# - プロファイルは、root が持つ原本の写しを使う（下の install）。
+# - 本物のトークンは、実行のたびに実行ロールで Parameter Store から読み、box run の環境にだけ渡す。
+#   ディスクには書かない。Box の中のエージェントには、偽の値だけが見える。
+set -euo pipefail
+
+if [ $# -ge 1 ] && [[ "$1" == */claude ]] && [ -x "$1" ]; then
+  shift
+fi
+
+SESSION=/etc/gekko16/session.json
+if [ ! -r "$SESSION" ]; then
+  echo "box-claude: $SESSION がない。MicroVM の起動（run のフック）が終わっていない" >&2
+  exit 1
+fi
+
+read -r PARAM REGION < <(python3 -I -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(s["claudeTokenParameter"], s["region"])
+' "$SESSION")
+
+ERR=$(mktemp)
+if ! TOKEN=$(aws ssm get-parameter --region "$REGION" --name "$PARAM" --with-decryption \
+      --query Parameter.Value --output text 2>"$ERR"); then
+  echo "box-claude: Parameter Store の $PARAM を読めない。set-credential で格納したかを確かめる" >&2
+  cat "$ERR" >&2
+  rm -f "$ERR"
+  exit 1
+fi
+rm -f "$ERR"
+
+export CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"
+unset TOKEN
+export PATH=/usr/local/bin:/usr/bin:/bin
+# Box は、自分以外のユーザーが持つプロファイルを読まない。root が持つ原本を、実行のたびに利用者のフォルダへ写す。
+# 毎回上書きするので、写しを書き換えても次の実行で原本に戻る
+PROFILE_DIR="$HOME/.config/gekko16/box"
+install -d -m 0700 "$PROFILE_DIR"
+install -m 0600 /opt/gekko16/box/profile.toml /opt/gekko16/box/policy.dw "$PROFILE_DIR/"
+exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "$@"

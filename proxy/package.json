@@ -1,0 +1,15 @@
+{
+  "name": "gekko16-connect",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "gekko16-connect": "gekko16-connect.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-lambda-microvms": "^3.1188.0",
+    "@aws-sdk/client-ssm": "^3.1188.0"
+  }
+}

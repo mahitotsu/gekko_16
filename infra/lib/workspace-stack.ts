@@ -1,0 +1,256 @@
+// 作業環境の静的な基盤。MicroVM そのものは、接続用プロキシ（proxy/）が利用者ごとに起動する。
+import * as path from 'node:path';
+import {
+  Aws, CfnOutput, RemovalPolicy, Stack, Tags,
+  aws_ec2 as ec2,
+  aws_efs as efs,
+  aws_iam as iam,
+  aws_lambda as lambda,
+  aws_logs as logs,
+  aws_route53resolver as r53r,
+  aws_s3_assets as assets,
+  aws_ssm as ssm,
+} from 'aws-cdk-lib';
+import type { StackProps } from 'aws-cdk-lib';
+import type { Construct } from 'constructs';
+
+export interface WorkspaceStackProps extends StackProps {
+  readonly users: string[];
+}
+
+const BASE_IMAGE_ARN = 'arn:aws:lambda:ap-northeast-1:aws:microvm-image:al2023-1';
+const BASE_IMAGE_VERSION = '4';
+const VPC_CIDR = '10.16.0.0/16';
+const AZ = 'ap-northeast-1a';
+// エージェントと作業環境が名前を引ける宛先。ほかは NXDOMAIN を返す。Microsoft のドメインは入れない
+const ALLOWED_DOMAINS = ['api.anthropic.com', 'github.com', 'api.github.com', '*.amazonaws.com'];
+
+export class WorkspaceStack extends Stack {
+  constructor(scope: Construct, id: string, props: WorkspaceStackProps) {
+    super(scope, id, props);
+    Tags.of(this).add('Project', 'gekko16');
+
+    // ---- ネットワーク: 1 AZ、公開サブネット、NAT なし。出口はコネクタの公開 IPv4 だけ
+    const vpc = new ec2.Vpc(this, 'Vpc', {
+      ipAddresses: ec2.IpAddresses.cidr(VPC_CIDR),
+      availabilityZones: [AZ],
+      natGateways: 0,
+      subnetConfiguration: [{ name: 'public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 }],
+      restrictDefaultSecurityGroup: false,
+    });
+    const subnetIds = vpc.publicSubnets.map((s) => s.subnetId);
+
+    const efsSg = new ec2.SecurityGroup(this, 'EfsSg', {
+      vpc, description: 'gekko16 EFS: NFS from the connector only', allowAllOutbound: false,
+    });
+    const connectorSg = new ec2.SecurityGroup(this, 'ConnectorSg', {
+      vpc, description: 'gekko16 MicroVM egress: HTTPS, NFS to EFS, VPC DNS', allowAllOutbound: false,
+    });
+    connectorSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'HTTPS');
+    connectorSg.addEgressRule(efsSg, ec2.Port.tcp(2049), 'NFS to EFS');
+    connectorSg.addEgressRule(ec2.Peer.ipv4(VPC_CIDR), ec2.Port.udp(53), 'VPC DNS');
+    connectorSg.addEgressRule(ec2.Peer.ipv4(VPC_CIDR), ec2.Port.tcp(53), 'VPC DNS');
+    efsSg.addIngressRule(connectorSg, ec2.Port.tcp(2049), 'NFS from the connector');
+
+    // ---- ログ
+    const microvmLogs = new logs.LogGroup(this, 'MicrovmLogs', {
+      logGroupName: '/gekko16/microvm', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const dnsLogs = new logs.LogGroup(this, 'DnsLogs', {
+      logGroupName: '/gekko16/dns', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
+    });
+
+    // ---- DNS Firewall: 許可リストのほかは NXDOMAIN。問い合わせはログに残す
+    const allowList = new r53r.CfnFirewallDomainList(this, 'DnsAllow', { name: 'gekko16-allow', domains: ALLOWED_DOMAINS });
+    const blockAll = new r53r.CfnFirewallDomainList(this, 'DnsBlockAll', { name: 'gekko16-block-all', domains: ['*'] });
+    const ruleGroup = new r53r.CfnFirewallRuleGroup(this, 'DnsRules', {
+      name: 'gekko16',
+      firewallRules: [
+        { firewallDomainListId: allowList.attrId, priority: 100, action: 'ALLOW' },
+        { firewallDomainListId: blockAll.attrId, priority: 200, action: 'BLOCK', blockResponse: 'NXDOMAIN' },
+      ],
+    });
+    new r53r.CfnFirewallRuleGroupAssociation(this, 'DnsRulesAssoc', {
+      name: 'gekko16', firewallRuleGroupId: ruleGroup.attrId, vpcId: vpc.vpcId, priority: 101,
+    });
+    const queryLog = new r53r.CfnResolverQueryLoggingConfig(this, 'DnsQueryLog', {
+      name: 'gekko16', destinationArn: dnsLogs.logGroupArn,
+    });
+    new r53r.CfnResolverQueryLoggingConfigAssociation(this, 'DnsQueryLogAssoc', {
+      resolverQueryLogConfigId: queryLog.attrId, resourceId: vpc.vpcId,
+    });
+
+    // ---- 実行ロール（利用者ごと）。EFS は本人のアクセスポイント経由だけ、Parameter Store は本人のパスだけ
+    const lambdaTrust = () => new iam.ServicePrincipal('lambda.amazonaws.com', {
+      conditions: { StringEquals: { 'aws:SourceAccount': Aws.ACCOUNT_ID } },
+    });
+    const logsStatement = new iam.PolicyStatement({
+      actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+      resources: [microvmLogs.logGroupArn, `${microvmLogs.logGroupArn}:*`],
+    });
+
+    const execRoles = new Map<string, iam.Role>();
+    for (const user of props.users) {
+      const role = new iam.Role(this, `ExecRole-${user}`, {
+        roleName: `gekko16-exec-${user}`,
+        assumedBy: lambdaTrust(),
+        description: `gekko16 MicroVM execution role for ${user}`,
+      });
+      role.addToPolicy(logsStatement);
+      role.addToPolicy(new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter/gekko16/users/${user}/*`],
+      }));
+      execRoles.set(user, role);
+    }
+
+    // ---- EFS: 利用者ごとのアクセスポイント。TLS が必須。ファイルシステムのポリシーが何も許さないので、
+    //      匿名の NFS クライアントは入れず、実行ロールの IAM のポリシー（本人のアクセスポイント経由だけ）で入る。
+    //      アクセスポイントの ARN をファイルシステムのポリシーに書くと循環するので、許可は IAM の側に置く
+    const fileSystem = new efs.FileSystem(this, 'Efs', {
+      vpc,
+      vpcSubnets: { subnets: vpc.publicSubnets },
+      securityGroup: efsSg,
+      encrypted: true,
+      performanceMode: efs.PerformanceMode.GENERAL_PURPOSE,
+      throughputMode: efs.ThroughputMode.ELASTIC,
+      removalPolicy: RemovalPolicy.DESTROY,
+      fileSystemPolicy: new iam.PolicyDocument({
+        statements: [new iam.PolicyStatement({
+          sid: 'DenyNonTls',
+          effect: iam.Effect.DENY,
+          principals: [new iam.AnyPrincipal()],
+          actions: ['*'],
+          resources: ['*'],
+          conditions: { Bool: { 'aws:SecureTransport': 'false' } },
+        })],
+      }),
+    });
+    const accessPoints = new Map<string, efs.AccessPoint>();
+    for (const user of props.users) {
+      const ap = fileSystem.addAccessPoint(`Ap-${user}`, {
+        path: `/users/${user}`,
+        posixUser: { uid: '1000', gid: '1000' },
+        createAcl: { ownerUid: '1000', ownerGid: '1000', permissions: '750' },
+      });
+      const role = execRoles.get(user)!;
+      const efsActions = ['elasticfilesystem:ClientMount', 'elasticfilesystem:ClientWrite'];
+      const viaAp = { StringEquals: { 'elasticfilesystem:AccessPointArn': ap.accessPointArn } };
+      role.addToPolicy(new iam.PolicyStatement({
+        actions: efsActions, resources: [fileSystem.fileSystemArn], conditions: viaAp,
+      }));
+      accessPoints.set(user, ap);
+    }
+
+    // ---- 出口のコネクタ（VPC_EGRESS、ServiceManaged の公開 IPv4）
+    const connectorRole = new iam.Role(this, 'ConnectorOperatorRole', {
+      roleName: 'gekko16-connector-operator',
+      // 条件を付けると引き受けに失敗する（実験 1 で確かめた）
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+    });
+    const connectorPolicy = new iam.Policy(this, 'ConnectorOperatorPolicy', {
+      roles: [connectorRole],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ['ec2:CreateNetworkInterface'],
+          resources: ['arn:aws:ec2:*:*:network-interface/*', 'arn:aws:ec2:*:*:subnet/*', 'arn:aws:ec2:*:*:security-group/*'],
+        }),
+        new iam.PolicyStatement({
+          actions: ['ec2:CreateTags'],
+          resources: ['arn:aws:ec2:*:*:network-interface/*'],
+          conditions: { StringEquals: { 'ec2:ManagedResourceOperator': 'network-connectors.lambda.amazonaws.com' } },
+        }),
+        new iam.PolicyStatement({ actions: ['ec2:AllocateAddress'], resources: ['arn:aws:ec2:*:*:elastic-ip/*'] }),
+        new iam.PolicyStatement({
+          actions: ['ec2:AssociateAddress'],
+          resources: ['arn:aws:ec2:*:*:elastic-ip/*'],
+          conditions: { StringLike: { 'aws:ResourceTag/aws:lambda:networkConnectorId': 'nc-*' } },
+        }),
+        new iam.PolicyStatement({
+          actions: ['ec2:AllocateAddress', 'ec2:AssociateAddress'],
+          resources: ['arn:aws:ec2:*:*:network-interface/*'],
+          conditions: { StringEquals: { 'ec2:ManagedResourceOperator': 'network-connectors.lambda.amazonaws.com' } },
+        }),
+      ],
+    });
+    const connector = new lambda.CfnNetworkConnector(this, 'EgressConnector', {
+      name: 'gekko16-egress',
+      operatorRole: connectorRole.roleArn,
+      configuration: {
+        vpcEgressConfiguration: {
+          subnetIds,
+          securityGroupIds: [connectorSg.securityGroupId],
+          networkProtocol: 'IPv4',
+          associatedComputeResourceTypes: ['MicroVm'],
+          elasticIpConfiguration: { type: 'ServiceManaged' },
+        },
+      },
+    });
+    connector.node.addDependency(connectorPolicy);
+    // synth の警告「ElasticIpConfiguration was unexpected」は、CDK に同梱の検証の型が古いため。登録済みの型にはある
+
+    // ---- MicroVM のイメージ。image/ を ZIP にして S3 に置き、Lambda がビルドする
+    const imageAsset = new assets.Asset(this, 'ImageSource', {
+      path: path.join(import.meta.dirname, '..', '..', 'image'),
+    });
+    const buildRole = new iam.Role(this, 'ImageBuildRole', {
+      roleName: 'gekko16-image-build',
+      assumedBy: lambdaTrust(),
+      description: 'gekko16 MicroVM image build',
+    });
+    imageAsset.grantRead(buildRole);
+    buildRole.addToPolicy(logsStatement);
+    const hooks = {
+      port: 9000,
+      microvmImageHooks: { ready: 'ENABLED', readyTimeoutInSeconds: 300 },
+      microvmHooks: {
+        run: 'ENABLED', runTimeoutInSeconds: 10,
+        resume: 'ENABLED', resumeTimeoutInSeconds: 10,
+        suspend: 'ENABLED', suspendTimeoutInSeconds: 5,
+        terminate: 'ENABLED', terminateTimeoutInSeconds: 5,
+      },
+    };
+    const image = new lambda.CfnMicrovmImage(this, 'WorkspaceImage', {
+      name: 'gekko16-workspace',
+      description: 'gekko16 workspace: VS Code serve-web, Claude Code in Strands Box, EFS',
+      baseImageArn: BASE_IMAGE_ARN,
+      baseImageVersion: BASE_IMAGE_VERSION,
+      buildRoleArn: buildRole.roleArn,
+      codeArtifact: { uri: `s3://${imageAsset.s3BucketName}/${imageAsset.s3ObjectKey}` },
+      // Box が新しい proc をマウントするのに要る（実験 1）。最小の権限ではない
+      additionalOsCapabilities: ['ALL'],
+      cpuConfigurations: [{ architecture: 'ARM_64' }],
+      resources: [{ minimumMemoryInMiB: 4096 }],
+      egressNetworkConnectors: [],
+      environmentVariables: [],
+      hooks,
+      logging: { cloudWatch: { logGroup: microvmLogs.logGroupName } },
+    });
+    image.node.addDependency(buildRole);
+
+    // ---- 接続用プロキシが読む、利用者ごとの設定（秘密は入れない）
+    for (const user of props.users) {
+      const config = {
+        region: Aws.REGION,
+        imageArn: image.attrImageArn,
+        imageVersion: image.attrLatestActiveImageVersion,
+        connectorArn: connector.attrArn,
+        executionRoleArn: execRoles.get(user)!.roleArn,
+        fileSystemId: fileSystem.fileSystemId,
+        accessPointId: accessPoints.get(user)!.accessPointId,
+        logGroup: microvmLogs.logGroupName,
+        tokenParameter: `/gekko16/users/${user}/claude-oauth-token`,
+      };
+      new ssm.StringParameter(this, `Config-${user}`, {
+        parameterName: `/gekko16/users/${user}/config`,
+        stringValue: Stack.of(this).toJsonString(config),
+        description: `gekko16 workspace config for ${user} (no secrets)`,
+      });
+    }
+
+    new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
+    new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });
+    new CfnOutput(this, 'ConnectorArn', { value: connector.attrArn });
+    new CfnOutput(this, 'FileSystemId', { value: fileSystem.fileSystemId });
+  }
+}

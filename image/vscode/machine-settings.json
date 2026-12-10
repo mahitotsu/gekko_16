@@ -1,0 +1,9 @@
+{
+  "claudeCode.disableLoginPrompt": true,
+  "claudeCode.claudeProcessWrapper": "/opt/gekko16/bin/box-claude",
+  "telemetry.telemetryLevel": "off",
+  "update.mode": "none",
+  "extensions.autoUpdate": false,
+  "extensions.autoCheckUpdates": false,
+  "workbench.enableExperiments": false
+}

@@ -6,7 +6,7 @@
 - **解くこと:** AI エージェントを使う開発で、誰が何をしたかを記録し、許可しない宛先への通信を止める。開発者は、いつもの VS Code と Claude Code を使える。
 - **採る方式:** 開発者 1 人に Lambda MicroVM を 1 台割り当て、中でブラウザ版の VS Code を動かす。Claude Code は Strands Box の中で動かし、通信を 1 件ずつ許可・拒否する。
 - **主な判断:** 置いただけでかかる費用を、出口の公開 IP 1 つに抑える。常時動くサーバーや専用の基盤を持たない（[代替案とトレードオフ](#6-代替案とトレードオフ)）。
-- **リスク:** Box はプレビュー版で、Lambda MicroVMs の中で動いた実績がまだない。PoC の最初に確かめ、動かなければ 1 人 1 台の EC2 に切り替える。
+- **リスク:** Box はプレビュー版で、Lambda MicroVMs の中では追加の OS 権限 `ALL` を付けたときだけ動く。仕様が変わって動かなくなれば、1 人 1 台の EC2 に切り替える。作業環境の起動は、いまは CloudTrail で辿れない。
 
 ## 1. 背景と範囲
 コーディングエージェントは、開発者の権限でコマンドを実行し、外部と通信する。エージェントが読んだファイルや Web ページに仕込まれた指示で、秘密情報が外へ送られうる。Claude Code の公式文書も、権限確認を省く設定では、届く範囲のものを攻撃者に持ち出されうると警告している（[Development containers](https://code.claude.com/docs/en/devcontainer)）。
@@ -57,16 +57,18 @@ MicroVM の URL へ届くには、IAM で発行する認証トークンが要る
 
 ただし、このトークンは、MicroVM へのすべての HTTP 要求のヘッダー（`X-aws-proxy-auth`）に付ける必要がある。ブラウザは、開いたページが出す要求に、自分でヘッダーを足せない。このため、ブラウザから MicroVM の URL を直接開いても入れない。
 
-そこで、開発者の PC で接続用プロキシ（ローカルプロキシ）を動かす。接続用プロキシは、AWS CLI を使う数十行のスクリプトで作れる見込みである（推定）。役目は、`aws ssm start-session` のポート転送と同じである。
+そこで、開発者の PC で接続用プロキシ（ローカルプロキシ）を動かす。接続用プロキシは、Node.js と AWS SDK で書いた 1 つのスクリプトで、実験 4 で動いた（[接続用プロキシ](../proxy/README.md)、[実験の記録](findings.md)）。役目は、`aws ssm start-session` のポート転送と同じである。
 
 1. IAM Identity Center の SSO で入った資格情報で、本人の MicroVM を起動するか再開する。
 2. トークンを発行し、期限の前に更新する。
 3. ブラウザから `http://localhost:8000` への要求を受け、トークンのヘッダーを付けて MicroVM に転送する。
 
+転送のとき、`Host` はエンドポイントの名前に書き換え、ブラウザが見ている元の `Host` を `X-Forwarded-Host` で渡す。VS Code のサーバーは、この値から、ブラウザが WebSocket をつなぐ先を決める。元の値を渡さないと、ブラウザが接続用プロキシを通らずにエンドポイントへつなごうとして失敗する（実験 4）。
+
 認可は IAM で決める。MicroVM の起動、トークンの発行、自分用の実行ロールを渡すことを、利用者ごとに許可する。利用者ごとに渡せる実行ロールを絞る IAM の条件は、PoC で確かめる。
 
 ### 5-2. UI は公式のブラウザ版 VS Code を第一候補にし、ライセンスの確認を条件にする
-第一候補は、Microsoft 公式の VS Code CLI に入っている `code serve-web` である。本家と同じ VS Code で、Marketplace の拡張機能を使える。MicroVM の URL は WebSocket を通すため、ブラウザ版の VS Code が使える見込みである（推定。[起動の仕様](https://docs.aws.amazon.com/lambda/latest/dg/microvms-launching.html)から）。
+第一候補は、Microsoft 公式の VS Code CLI に入っている `code serve-web` である。本家と同じ VS Code で、Marketplace の拡張機能を使える。接続用プロキシ経由で、ブラウザ版の VS Code が開き、ターミナルも動いた（[実験の記録](findings.md)）。
 
 採用の条件は、ライセンスの確認である。VS Code Server のライセンスには、次の 2 つが並んでいる（[ライセンス](https://code.visualstudio.com/license/server)）。
 
@@ -75,26 +77,24 @@ MicroVM の URL へ届くには、IAM で発行する認証トークンが要る
 
 公式の FAQ も、サービスとしてのホストは認めず、1 つのサーバーは 1 人が使う前提だとしている（[VS Code Server](https://code.visualstudio.com/docs/remote/vscode-server)）。1 人 1 台は FAQ の前提に合う。ただし、AWS 上の MicroVM が「社内ネットワークの機器」に当たるかは、条文だけでは判断できない。法務に確かめ、認められない場合は code-server（Coder 社の OSS、MIT ライセンス）に切り替える。code-server の拡張機能は、Open VSX から入れる。
 
-`code serve-web` の認証の方式と、起動時に本体を Microsoft から取得するかは、公式の文書で確かめられなかった。PoC で確かめ、取得する場合はイメージに焼き込む。
+`code serve-web` は、最初の接続のときにサーバーの本体を Microsoft から取得する。そこで、イメージのビルドのときに一度起動して取得させ、拡張機能もそのサーバーに入れておく。版は commit で固定する。実行中は Microsoft のドメインを DNS Firewall で許可しないが、VS Code は動いた（[実験の記録](findings.md)）。`serve-web` 自身の接続トークンは使わず（`--without-connection-token`）、入口は MicroVM の認証トークンで守る。
 
 ### 5-3. Claude Code は Box の中でだけ動かす
 Claude Code は、VS Code の統合ターミナルで `box run claude` として使う。これが確実に Box の中で動く方法である。
 
-Claude Code の VS Code 拡張（チャット欄と差分の表示）を、Box の中で動かせる見込みもある。拡張には、Claude Code の本体を起動するコマンドを差し替える設定 `claudeProcessWrapper` がある（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。ここに `box run` を呼ぶスクリプトを指定すれば、本体を Box の中で起動できるかもしれない。`box run` は、`--` の後ろの引数をエージェントに渡す（[Box の CLI](https://github.com/strands-agents/box/blob/main/docs/cli/cli.md)）。ただし、次の 3 点は文書で確かめられなかった。
+Claude Code の VS Code 拡張（チャット欄と差分の表示）も、本体を Box の中で動かして使える。拡張には、本体を起動するコマンドを差し替える設定 `claudeProcessWrapper` がある（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。ここにラッパー（`box-claude`）を指定する。ラッパーは、拡張が渡す本体のパスを捨て、`box run` で Box の中の本体を起動する。ブラウザ版の VS Code で、拡張のチャット欄が応答し、本体が Box の中で動いた。`box run` は、拡張と本体の間の標準入出力をそのまま中継した（[実験の記録](findings.md)）。
 
-- `box run` が、拡張と本体の間の標準入出力をそのまま中継するか。
-- 拡張が、ファイルの読み書きを本体に任せるか、拡張自身（Box の外）で行うか。
-- 拡張が、ブラウザ版の VS Code で動くか。
+`claudeProcessWrapper` は、利用者が変えられない Machine の設定としてイメージに焼き込む。設定を外して拡張を使うと、本体が Box の外で動き、ポリシーも認証情報の隠し方も効かなくなるからである。拡張が、ファイルの読み書きを本体に任せるか、拡張自身（Box の外）で行うかは、まだ確かめていない。
 
-PoC で確かめ、成り立たなければターミナルで使う。拡張を、`claudeProcessWrapper` を設定しないまま使わせてはならない。本体が Box の外で動き、ポリシーも認証情報の隠し方も効かなくなるからである。
+Box は、自分以外のユーザーが持つプロファイルを読まない。そこで、root が持つ原本をイメージに置き、ラッパーが実行のたびに利用者のフォルダへ写して使う。毎回上書きするので、写しを書き換えても次の実行で原本に戻る。ただし、利用者が `box run` を直接使えば、緩めたポリシーで動かせる（[8 節](#8-リスクと対策)）。
 
 拡張は、認証情報がないと判断すると、サインインの画面とリンクを出す。これを避けるため、次の 3 つを組み合わせる。
 
-- **画面を出さない:** イメージの VS Code の設定に、`claudeCode.disableLoginPrompt: true` を入れる（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。
-- **認証は環境変数で渡す:** ラッパーが、選んだ契約に応じて `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_USE_BEDROCK=1` のどれかを Box の中に入れる。値は偽のもので、本物はゲートウェイが付ける（[5-5](#5-5-推論の契約はclaude-code-が対応するものから選べる)）。
+- **画面を出さない:** イメージの VS Code の Machine の設定に、`claudeCode.disableLoginPrompt: true` を入れる（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。serve-web の環境には、`CLAUDE_CODE_SKIP_AUTH_LOGIN=1` も入れる。拡張のコードが読む環境変数で、公式の文書にはない。
+- **認証は環境変数で渡す:** ラッパーが、選んだ契約の認証情報を `box run` の環境に渡す。Box の中のエージェントには偽の値が見え、本物はゲートウェイが付ける（[5-5](#5-5-推論の契約はclaude-code-が対応するものから選べる)）。
 - **ログインを完了させない:** ログインの画面のドメインは、Box の許可リストにも DNS Firewall にも入れない。設定を外してリンクを押しても、本物の資格情報は MicroVM に入らない。
 
-ただし、`disableLoginPrompt` は、文書上はサードパーティのプロバイダー（Bedrock など）向けの設定である。claude.ai のプランのトークンを環境変数で渡したときに、拡張が画面を出さずに動くかは、PoC で確かめる。動かない場合、claude.ai のプランの利用者は、ターミナルで使う。
+claude.ai のプランのトークンで、拡張はログインの画面を出さずに応答した（[実験の記録](findings.md)）。2 つの設定のどちらが効いたかは、切り分けていない。
 
 ### 5-4. エージェントの通信は、Box のゲートウェイで 1 件ずつ判定する
 Box は、エージェントを Linux の名前空間と seccomp で囲む。外への通信は、Box のゲートウェイを通る。ゲートウェイは、`box.toml`（Box の設定ファイル）の `[egress.*]` に書いた宛先と、ポリシー（Dogwood という言語で書く `policy.dw`）に照らして、通信を 1 件ずつ許可・拒否する（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。ポリシーは既定で拒否で、`forbid` が `permit` に勝つ（[policy](https://github.com/strands-agents/box/blob/main/docs/user/policy.md)）。
@@ -128,7 +128,9 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 
 1. **発行する:** claude.ai のプランは、PC のターミナルで `claude setup-token` を実行する。Anthropic API は、Claude Console の画面で API キーを作る。
 2. **格納する:** 接続用プロキシの格納のコマンドに、画面に表示しない入力で渡す。コマンドは、接続用プロキシと同じ SSO の資格情報で、本人のパス（例: `/gekko16/users/<利用者>/claude-oauth-token`）に SecureString として書く。`aws ssm put-parameter --value` に直接書くと、シェルの履歴とプロセスの一覧に値が残るため、使わない。
-3. **読む:** MicroVM は、run と resume の合図のときに、利用者ごとの実行ロールでこれを読み、Box のゲートウェイに渡す。イメージのビルドのときには読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
+3. **読む:** ラッパーが Box を起動するたびに、利用者ごとの実行ロールでこれを読み、`box run` の環境にだけ渡す。ディスクには書かない。イメージのビルドのときには読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
+
+格納の記録は CloudTrail に残る。値は `HIDDEN_DUE_TO_SECURITY_REASONS` に伏せられ、格納した利用者のロールとセッション名が残った（[実験の記録](findings.md)）。
 
 書けるのは本人のパスだけにする。IAM Identity Center の権限セットで、`PutParameter` を `${aws:PrincipalTag/userName}` を含むパスに限る。読む側の実行ロールも、本人のパスに限る。他人のパラメータは、書けず読めない。トークンを更新するときは、同じコマンドで上書きする。
 
@@ -141,12 +143,12 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 
 | ログ | 分かること | 利用者との結び付け |
 |---|---|---|
-| CloudTrail | MicroVM の起動、トークンの発行、AWS API の呼び出し | IAM Identity Center の利用者（推定） |
+| CloudTrail | AWS API の呼び出し。MicroVM の起動とトークンの発行は、管理イベントに残らなかった | IAM Identity Center の利用者のロールとセッション名 |
 | Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール | 利用者名を入れたログストリーム |
 | Bedrock の呼び出しログ（Bedrock を選んだ場合） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
 | DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 結び付かない。送信元はコネクタの ENI の IP で、コネクタを共有する MicroVM で同じになる（[実験の記録](findings.md)） |
 
-起動とトークンの発行が CloudTrail に残るのは、Lambda の API の呼び出しが CloudTrail に残ることからの推定である。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。gekko_15 でも、この形で送った。
+MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、終了（`TerminateMicrovm`）は、CloudTrail の管理イベントに 1 件も残らなかった。一方で、`GetMicrovm` やイメージの作成は残った（[実験の記録](findings.md)）。このため、誰が作業環境を起動し、入口のトークンを発行したかを、いまは CloudTrail で辿れない。データイベントとして記録できるかは、確かめていない。代わりの手がかりは、MicroVM のログに残る run の合図（利用者名と MicroVM の ID）である。ただし、利用者名は起動した人が渡す値で、IAM で確かめた主体ではない。実行ロールを `iam:PassRole` の条件で本人のものに限れば、実行ロールの名前から利用者を辿れる見込みである（推定）。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。gekko_15 でも、この形で送った。
 
 記録の厚さは、推論の契約によって違う。Bedrock を選ぶと、AWS の中に呼び出しログが残り、IAM で統制できる。ほかの契約では、モデル呼び出しの記録は各社の管理画面にあり、AWS の中には残らない。どの契約でも、Box の判定記録には、推論先への要求と、その許可・拒否が残る。記録を AWS の中で完結させたいプロジェクトは、Bedrock を選ぶ。
 
@@ -176,7 +178,7 @@ EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る
 ## 6. 代替案とトレードオフ
 | 論点 | 採る案 | 退けた案 | 退けた理由 | 採る案の欠点 |
 |---|---|---|---|---|
-| 動かす場所 | Lambda MicroVMs | EC2 の 1 人 1 台 | OS の更新と停止の管理が要る | Box での動作が未検証。寿命は最長 8 時間 |
+| 動かす場所 | Lambda MicroVMs | EC2 の 1 人 1 台 | OS の更新と停止の管理が要る | 追加の OS 権限 `ALL` が要る。寿命は最長 8 時間 |
 | 動かす場所 | Lambda MicroVMs | ECS 上で Box | 外側のコンテナの seccomp と AppArmor を緩める必要がある（[Box の Linux 要件](https://github.com/strands-agents/box/blob/main/docs/user/linux-requirements.md)） | 同上 |
 | 動かす場所 | Lambda MicroVMs | AgentCore Runtime と Box | HTTP で呼び出して任せる基盤で、人が中に入って作業する用途に向かない | 同上 |
 | 動かす場所 | Lambda MicroVMs | Coder on EKS と 4 層の防御 | EKS、Network Firewall、有償ライセンスの運用が要る | 統制は薄くなる |
@@ -222,6 +224,9 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | 判定記録の送信の失敗 | 再送されず、記録が失われる（[テレメトリ](https://github.com/strands-agents/box/blob/main/docs/user/telemetry.md)） | 書き込みの失敗を、Box の出力で監視する |
 | MicroVM の寿命（最長 8 時間） | EFS の外に置いたものが消える | 作業ディレクトリを EFS に置く。EFS がマウントできなければ、こまめに GitHub に push する運用に戻る |
 | 公開 IP を持つ ENI | インターネットから届くアドレスを持つ | セキュリティグループに受信のルールを置かない |
+| MicroVM の起動とトークンの発行が、CloudTrail の管理イベントに残らない（[実験の記録](findings.md)） | 誰が作業環境を起動し、入口を開いたかを、CloudTrail で辿れない | データイベントで記録できるかを確かめる。実行ロールを本人のものに限り、MicroVM のログの run の合図と合わせて辿る |
+| 利用者が、自分の Box のポリシーを書き換えられる | 利用者が意図して `box run` を直接使えば、緩めたポリシーでエージェントを動かせる | ラッパーが毎回原本で上書きする。DNS Firewall の許可リストは利用者には変えられない。エージェント自身は、Box の規則でプロファイルを書き換えられない |
+| 拡張は、1 回のチャットで本体を複数起動する | Box の実行が同時に増え、MicroVM のメモリを使う | イメージの最低メモリを 4 GB にした。PoC で使い方に応じて測る |
 | DNS のログから利用者を辿れない | 名前解決の記録が、利用者に結び付かない | 利用者は、Box の判定記録と CloudTrail で辿る。DNS でも辿る必要があれば、利用者ごとにコネクタを分ける（公開 IP も利用者ごとに要る） |
 | 1 つの AZ の障害 | 外に出られなくなる | PoC は 1 つの AZ で始め、本番で 2 つに増やすかを決める |
 | VS Code のライセンス | 公式版を使えない | code-server に切り替えられるようにしておく |
@@ -230,7 +235,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 新しく作るため、既存からの移行はない。展開は、次の順に進める。
 
 1. Box と EFS が Lambda MicroVM の中で動くことを確かめる。`ALL` の権限で動くことを確かめた（[実験の記録](findings.md)）。
-2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせるか、拡張がログインの画面を出さないか、Box の中から GitHub に push できることも確かめる。
+2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせること、拡張がログインの画面を出さないことを確かめた（[実験の記録](findings.md)）。Box の中から GitHub に push できることは、次に確かめる。
 3. Box のポリシーを `log_only` で動かし、許可リストを固める。
 4. 許可しない宛先への通信が止まること、4 つのログから利用者を辿れることを試験する。
 5. VS Code Server のライセンスを法務に確かめ、UI を決める。
@@ -241,10 +246,9 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 ## 10. 未決事項
 - **この設計の承認までに:** PoC の期間（2〜4 週間の見込み。推定）と、PoC に参加するプロジェクト。
 - **実装の間に:**
-  - VS Code 拡張を Box の中で動かせるか。claude.ai のプランで、ログインの画面を出さずに動くか
-  - `code serve-web` の認証と、本体の取得
+  - Box の中から GitHub に push できるか。PAT を Box のゲートウェイだけに持たせられるか
+  - MicroVM の起動とトークンの発行を、CloudTrail のデータイベントなどで記録できるか
   - 利用者ごとに実行ロールを絞る IAM の条件と、Identity Center のタグの渡し方
   - EFS の watchdog なしで、8 時間に近い利用でマウントが続くか
-  - CloudTrail のログから利用者を辿れるか
-  - SecureString の値が CloudTrail に出ないか
+  - 拡張が、ファイルの読み書きを本体（Box の中）に任せるか
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。

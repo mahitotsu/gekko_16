@@ -1,0 +1,6 @@
+{
+  "app": "node bin/gekko16.ts",
+  "context": {
+    "@aws-cdk/core:newStyleStackSynthesis": true
+  }
+}

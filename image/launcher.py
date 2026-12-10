@@ -1,0 +1,227 @@
+"""作業環境のランチャー。root で動く。
+
+- 起動したらすぐ、利用者 dev として `code serve-web` を 8000 番で起動する。ビルドの ready のフックは、
+  serve-web が応答するまで待つ。スナップショットには、動いている serve-web が入る。
+- 9000 番で、Lambda MicroVMs のライフサイクルのフックを受ける。
+  - run: runHookPayload の利用者名、ファイルシステム、アクセスポイントを受け取り、
+    /etc/gekko16/session.json に書き、EFS を /workspace にマウントする。
+  - resume: マウントが生きているかを確かめ、切れていればマウントし直す。
+- 任意のコマンドを実行する口は開けない。payload の値は、正規表現で確かめたものだけを使う。
+"""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOOK_PREFIX = "/aws/lambda-microvms/runtime/v1/"
+DEV_HOME = "/home/dev"
+WORKSPACE = "/workspace"
+SESSION = "/etc/gekko16/session.json"
+VERSIONS = "/opt/gekko16/versions.env"
+
+USER = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+FS_ID = re.compile(r"^fs-[0-9a-f]{8,40}$")
+AP_ID = re.compile(r"^fsap-[0-9a-f]{8,40}$")
+REGION = re.compile(r"^[a-z]{2}-[a-z]+-[0-9]$")
+
+STATE = {"serve_web": None, "mount": "none", "session": None}
+LOCK = threading.Lock()
+
+
+def log(*args):
+    print("launcher:", *args, flush=True)
+
+
+def versions():
+    out = {}
+    with open(VERSIONS) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k] = v
+    return out
+
+
+def serve_web_cmd():
+    commit = versions()["VSCODE_COMMIT"]
+    return [
+        "/usr/sbin/runuser", "-u", "dev", "--",
+        "/opt/vscode/code", "serve-web",
+        "--host", "0.0.0.0", "--port", "8000",
+        "--without-connection-token", "--accept-server-license-terms", "--disable-telemetry",
+        "--server-data-dir", f"{DEV_HOME}/.vscode-server",
+        "--default-folder", WORKSPACE,
+        "--commit-id", commit,
+    ]
+
+
+def serve_web_env():
+    env = {
+        "HOME": DEV_HOME,
+        "USER": "dev",
+        "PATH": "/opt/gekko16/bin:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "SHELL": "/usr/bin/bash",
+        "VSCODE_CLI_DATA_DIR": f"{DEV_HOME}/.vscode-cli",
+        # 拡張にログインの画面を出させない（拡張のコードが読む環境変数。公式の文書にはない）
+        "CLAUDE_CODE_SKIP_AUTH_LOGIN": "1",
+    }
+    return env
+
+
+def keep_serve_web():
+    """serve-web を起動し、落ちたら起動し直す。"""
+    while True:
+        log("starting serve-web")
+        p = subprocess.Popen(serve_web_cmd(), env=serve_web_env(), cwd=DEV_HOME)
+        with LOCK:
+            STATE["serve_web"] = p.pid
+        code = p.wait()
+        log(f"serve-web exited with {code}; restarting in 2s")
+        time.sleep(2)
+
+
+def serve_web_ready(timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8000/", timeout=3) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def is_mounted():
+    try:
+        with open("/proc/mounts") as f:
+            return any(line.split()[1] == WORKSPACE and line.split()[2].startswith("nfs") for line in f)
+    except OSError:
+        return False
+
+
+def mount_efs(fs, ap):
+    with LOCK:
+        STATE["mount"] = "mounting"
+    started = time.time()
+    p = subprocess.run(
+        ["mount", "-t", "efs", "-o", f"tls,iam,accesspoint={ap}", f"{fs}:/", WORKSPACE],
+        capture_output=True, text=True, timeout=120,
+    )
+    ok = p.returncode == 0 and is_mounted()
+    with LOCK:
+        STATE["mount"] = "mounted" if ok else "failed"
+    log(f"mount {fs} {ap}: exit={p.returncode} mounted={ok} seconds={time.time() - started:.1f}")
+    if p.stderr:
+        log("mount stderr:", p.stderr[-2000:])
+
+
+def check_mount():
+    """resume のあと。マウントが応答するかを確かめ、だめならマウントし直す。"""
+    with LOCK:
+        session = STATE["session"]
+    if not session:
+        return
+    alive = False
+    if is_mounted():
+        try:
+            subprocess.run(["stat", "-t", WORKSPACE], capture_output=True, timeout=10, check=True)
+            alive = True
+        except Exception:
+            alive = False
+    log(f"resume: mount alive={alive}")
+    if not alive:
+        subprocess.run(["umount", "-f", "-l", WORKSPACE], capture_output=True, timeout=30)
+        mount_efs(session["fileSystemId"], session["accessPointId"])
+
+
+def parse_payload(body):
+    """run のフックの本文から、runHookPayload を取り出す。届く形が文書で確かめられないので、両方を受ける。"""
+    try:
+        doc = json.loads(body or "{}")
+    except ValueError:
+        return None, [], None
+    keys = sorted(doc.keys()) if isinstance(doc, dict) else []
+    payload = None
+    if isinstance(doc, dict):
+        for k in ("runHookPayload", "payload"):
+            if k in doc:
+                payload = doc[k]
+                break
+        if payload is None and "user" in doc:
+            payload = doc
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = None
+    return (payload if isinstance(payload, dict) else None), keys, doc.get("microvmId") if isinstance(doc, dict) else None
+
+
+def on_run(body):
+    payload, keys, microvm_id = parse_payload(body)
+    log(f"run: body keys={keys}")
+    if not payload:
+        log("run: no runHookPayload; EFS is not mounted")
+        return
+    user, fs, ap = payload.get("user", ""), payload.get("fileSystemId", ""), payload.get("accessPointId", "")
+    region = payload.get("region", "ap-northeast-1")
+    if not (USER.match(user) and FS_ID.match(fs) and AP_ID.match(ap) and REGION.match(region)):
+        log("run: payload rejected (format)")
+        return
+    session = {
+        "user": user,
+        "region": region,
+        "microvmId": microvm_id,
+        "fileSystemId": fs,
+        "accessPointId": ap,
+        "claudeTokenParameter": f"/gekko16/users/{user}/claude-oauth-token",
+    }
+    os.makedirs("/etc/gekko16", exist_ok=True)
+    tmp = SESSION + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(session, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SESSION)
+    with LOCK:
+        STATE["session"] = session
+    log(f"run: user={user} fs={fs} ap={ap}")
+    threading.Thread(target=mount_efs, args=(fs, ap), daemon=True).start()
+
+
+class Hooks(BaseHTTPRequestHandler):
+    def do_POST(self):
+        name = self.path[len(HOOK_PREFIX):] if self.path.startswith(HOOK_PREFIX) else self.path
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode(errors="replace") if length else ""
+        log(f"hook {name}")
+        status = 200
+        if name == "ready":
+            status = 200 if serve_web_ready(240) else 500
+            log(f"ready: serve-web {'answers' if status == 200 else 'did not answer'}")
+        elif name == "run":
+            on_run(body)
+        elif name == "resume":
+            threading.Thread(target=check_mount, daemon=True).start()
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == "__main__":
+    # Lambda が渡す PATH には /usr/sbin がない（runuser と mount の補助が見つからない）
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    threading.Thread(target=keep_serve_web, daemon=True).start()
+    log("hooks on 9000")
+    ThreadingHTTPServer(("0.0.0.0", 9000), Hooks).serve_forever()

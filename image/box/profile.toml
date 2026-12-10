@@ -1,0 +1,21 @@
+# 作業環境の Box のプロファイル。ラッパー（/opt/gekko16/bin/box-claude）が、ファイルのパスで指定して使う。
+# プロジェクト（カレントディレクトリ）の外に置く。Box は、プロジェクトの中にあるプロファイルを拒む。
+packs = ["@box/claude", "@box/claude-subscription", "@box/git"]
+policies = ["policy.dw"]
+
+# エージェントは、プロジェクトに読み書きできる
+[project]
+access = "write"
+
+[options]
+# 推論は claude.ai のプランのトークン（@box/claude-subscription）。本物は Box のゲートウェイだけが持つ
+claude.host = "anthropic"
+# 本体は、拡張と同じ VSIX から取り出したもの
+claude.path = "/opt/gekko16/claude/claude"
+claude.import-mcp = "false"
+claude.import-hooks = "false"
+claude.import-memory = "false"
+agent.skip-permissions = "false"
+
+[profile]
+name = "gekko16"

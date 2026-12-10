@@ -1,0 +1,35 @@
+// 作業環境の Box のポリシー。Box CLI の @box/scoped を元に、IMDS とリンクローカルのアドレスを拒む規則を足した。
+// 通信の許可は、pack の経路（api.anthropic.com）がポリシーに足す。ほかの宛先は、規則がないので拒否される。
+
+// Box のシェルは、エージェントが渡したコマンドを動かせる。コマンドが触る各ファイルは、それぞれ判定される
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+// /dev/null への読み書き
+@id("dev_null")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+when { context.input.path == "/dev/null" };
+
+// IMDS（実行ロールの資格情報を配る口）と、リンクローカルのアドレスを拒む（実験 1 と同じ規則）
+@id("aws_metadata_addresses")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  (context.input has ip4 && context.input.ip4 == "169.254.169.254") ||
+  (context.input has ip6 && context.input.ip6 == "fd00:ec2::254")
+};
+
+@id("aws_metadata_hosts")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  context.input.host == "169.254.169.254" ||
+  context.input.host == "instance-data" ||
+  context.input.host == "instance-data.ec2.internal"
+};
+
+@id("link_local_v4")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input has ip4 && context.input.ip4 like "169.254.*" };
+
+@id("link_local_hosts")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host like "169.254.*" };
