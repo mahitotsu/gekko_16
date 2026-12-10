@@ -1,0 +1,34 @@
+{
+  "kind": "grid",
+  "title": "推奨構成の全体図",
+  "desc": "開発者は PC の接続用プロキシで IAM Identity Center にログインし、自分専用の Lambda MicroVM に入ってブラウザの VS Code を使う。Claude Code は Strands Box の中で動き、外への通信は Box のゲートウェイが許可リストで判定し、推論の認証情報を Parameter Store から付けてから、公開 IP 1 つの VPC の出口と DNS Firewall を通って出る。判定記録は CloudWatch Logs に送る。",
+  "nodes": [
+    { "id": "dev", "row": 0, "col": 0, "shape": "actor", "lines": ["開発者", "ブラウザ"] },
+    { "id": "proxy", "row": 0, "col": 1, "lines": ["接続用プロキシ", "開発者の PC で動く"] },
+    { "id": "idc", "row": 0, "col": 2, "icon": "icons/identity-center.svg", "lines": ["IAM Identity Center", "SSO"] },
+    { "id": "vscode", "row": 1, "col": 1, "cls": "k1", "icon": "icons/lambda.svg", "lines": ["VS Code（Web）", "1 人 1 台"] },
+    { "id": "ps", "row": 1, "col": 2, "icon": "icons/systems-manager.svg", "lines": ["Parameter Store", "推論の認証情報"] },
+    { "id": "box", "row": 2, "col": 1, "cls": "k1", "lines": ["Strands Box", "中で Claude Code"] },
+    { "id": "gw", "row": 3, "col": 1, "cls": "k1", "lines": ["Box のゲートウェイ", "許可リストと鍵の注入"] },
+    { "id": "logs", "row": 3, "col": 2, "icon": "icons/cloudwatch.svg", "lines": ["CloudWatch Logs", "判定記録"] },
+    { "id": "vpc", "row": 4, "col": 1, "icon": "icons/vpc.svg", "lines": ["VPC の出口", "公開 IP 1 つ"] },
+    { "id": "dns", "row": 4, "col": 2, "icon": "icons/route53.svg", "lines": ["DNS Firewall", "許可したドメインだけ"] },
+    { "id": "net", "row": 5, "col": 0, "lines": ["許可した宛先", "GitHub・パッケージ"] },
+    { "id": "inf", "row": 5, "col": 1, "icon": "icons/bedrock.svg", "lines": ["推論先", "Bedrock・Anthropic"] }
+  ],
+  "groups": [{ "label": "Lambda MicroVM", "nodes": ["vscode", "box", "gw"] }],
+  "edges": [
+    { "from": "dev", "to": "proxy", "label": "開く" },
+    { "from": "proxy", "to": "idc", "label": "SSO で入る" },
+    { "from": "proxy", "to": "vscode", "label": "トークン付きで転送" },
+    { "from": "vscode", "to": "box", "label": "box run claude" },
+    { "from": "box", "to": "gw", "label": "通信を頼む" },
+    { "from": "ps", "to": "gw", "label": "起動時に読む", "dotted": true },
+    { "from": "gw", "to": "logs", "label": "判定を記録", "dotted": true },
+    { "from": "gw", "to": "vpc", "label": "許可分だけ" },
+    { "from": "vpc", "to": "dns", "label": "名前を引く" },
+    { "from": "vpc", "to": "net", "label": "出る" },
+    { "from": "vpc", "to": "inf", "label": "認証を付けて呼ぶ" }
+  ],
+  "note": "矢印は要求の向き。点線はログと認証情報の流れ。"
+}
