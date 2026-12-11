@@ -2,6 +2,7 @@
 //   npx cdk deploy -c users=alice,bob
 import { App } from 'aws-cdk-lib';
 import { WorkspaceStack } from '../lib/workspace-stack.ts';
+import { EdgeStack } from '../lib/edge-stack.ts';
 
 const app = new App();
 const raw = String(app.node.tryGetContext('users') ?? '');
@@ -15,8 +16,21 @@ if (users.length === 0) {
   throw new Error('利用者を -c users=<名前>[,<名前>...] で渡す');
 }
 
-new WorkspaceStack(app, 'Gekko16Workspace', {
+const workspace = new WorkspaceStack(app, 'Gekko16Workspace', {
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'ap-northeast-1' },
   description: 'gekko16 workspace (experiment 4): VPC egress, DNS Firewall, EFS, MicroVM image with VS Code and Strands Box',
   users,
+});
+
+// 入口（実験 6）: CloudFront、Cognito、起動のワーカー。-c idleSeconds=600 で、放置で止まるまでの時間を縮められる（試験用）
+const num = (k: string) => (app.node.tryGetContext(k) ? Number(app.node.tryGetContext(k)) : undefined);
+new EdgeStack(app, 'Gekko16Edge', {
+  env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'ap-northeast-1' },
+  description: 'gekko16 entrance (experiment 6): CloudFront, Cognito, and the MicroVM launcher',
+  users,
+  imageArn: workspace.imageArn,
+  connectorArn: workspace.connectorArn,
+  executionRoleArns: workspace.executionRoleArns,
+  idleSeconds: num('idleSeconds'),
+  refreshMinutes: num('refreshMinutes'),
 });

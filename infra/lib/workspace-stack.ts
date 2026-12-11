@@ -28,6 +28,11 @@ const AZ = 'ap-northeast-1a';
 const ALLOWED_DOMAINS = ['api.anthropic.com', 'github.com', 'api.github.com', '*.amazonaws.com'];
 
 export class WorkspaceStack extends Stack {
+  // 入口のスタック（edge-stack.ts）が MicroVM を起動するために使う
+  public readonly imageArn: string;
+  public readonly connectorArn: string;
+  public readonly executionRoleArns: string[];
+
   constructor(scope: Construct, id: string, props: WorkspaceStackProps) {
     super(scope, id, props);
     Tags.of(this).add('Project', 'gekko16');
@@ -311,6 +316,10 @@ export class WorkspaceStack extends Stack {
     });
     trail.node.addDependency(trailBucket.policy!);
     trail.node.addDependency(trailLogsRole);
+
+    this.imageArn = image.attrImageArn;
+    this.connectorArn = connector.attrArn;
+    this.executionRoleArns = props.users.map((u) => execRoles.get(u)!.roleArn);
 
     new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
     new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });

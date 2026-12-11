@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# どのフォルダの Node.js の依存も、コミットしない
+node_modules/

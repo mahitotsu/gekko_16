@@ -3,7 +3,8 @@
   "claudeCode.claudeProcessWrapper": "/opt/gekko16/bin/box-claude",
   "telemetry.telemetryLevel": "off",
   "update.mode": "none",
-  "extensions.autoUpdate": false,
+  "extensions.autoUpdate": "off",
   "extensions.autoCheckUpdates": false,
-  "workbench.enableExperiments": false
+  "workbench.enableExperiments": false,
+  "terminal.integrated.copyOnSelection": true
 }

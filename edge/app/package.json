@@ -1,0 +1,19 @@
+{
+  "name": "gekko16-edge-app",
+  "private": true,
+  "type": "module",
+  "description": "gekko16 の入口の Lambda: ログイン、起動待ち、設定（web.mjs）と、起動とトークンの更新（worker.mjs）",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1189.0",
+    "@aws-sdk/client-lambda-microvms": "^3.1189.0",
+    "@aws-sdk/client-scheduler": "^3.1189.0",
+    "@aws-sdk/client-sqs": "^3.1189.0",
+    "@aws-sdk/client-ssm": "^3.1189.0",
+    "@aws-sdk/client-sts": "^3.1189.0",
+    "@aws-sdk/signature-v4a": "^3.1138.0",
+    "aws-jwt-verify": "^5.2.1"
+  }
+}
