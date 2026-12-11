@@ -5,7 +5,7 @@
 //   node gekko16-connect.mjs down --user <名前>              本人の MicroVM を一時停止する
 //   node gekko16-connect.mjs terminate --user <名前>         本人の MicroVM を終了する（EFS の作業は残る）
 //   node gekko16-connect.mjs status --user <名前>            状態を表示する
-//   node gekko16-connect.mjs set-credential claude-oauth --user <名前>
+//   node gekko16-connect.mjs set-credential claude-oauth|github-pat --user <名前>
 //                                                          `claude setup-token` のトークンを、画面に出さずに受けて格納する
 //
 // --user を省くと、環境変数 GEKKO16_USER を使う。
@@ -253,14 +253,28 @@ function readHidden(prompt) {
   });
 }
 
+// 利用者が自分で格納する秘密の種類。値は画面に出さず、形だけを確かめる
+const CREDENTIALS = {
+  'claude-oauth': {
+    param: 'claude-oauth-token', prefix: 'sk-ant-oat01-',
+    prompt: '`claude setup-token` が表示したトークンを貼り付けて Enter（画面には出ない）: ',
+    description: 'claude.ai subscription token for gekko16 (written by the user)',
+  },
+  'github-pat': {
+    param: 'github-pat', prefix: 'github_pat_',
+    prompt: '検証用のリポジトリだけに書ける fine-grained PAT を貼り付けて Enter（画面には出ない）: ',
+    description: 'GitHub fine-grained PAT for gekko16 (written by the user)',
+  },
+};
+
 async function setCredential(user, kind) {
-  if (kind !== 'claude-oauth') throw new Error('いまは claude-oauth だけを受ける');
-  const value = (await readHidden('`claude setup-token` が表示したトークンを貼り付けて Enter（画面には出ない）: ')).trim();
-  if (!value.startsWith('sk-ant-oat01-')) throw new Error('claude setup-token のトークンの形ではない（sk-ant-oat01- で始まる）');
-  const name = `/gekko16/users/${user}/claude-oauth-token`;
+  const c = CREDENTIALS[kind];
+  if (!c) throw new Error(`種類は ${Object.keys(CREDENTIALS).join(' か ')}`);
+  const value = (await readHidden(c.prompt)).trim();
+  if (!value.startsWith(c.prefix)) throw new Error(`${kind} の形ではない（${c.prefix} で始まる）`);
+  const name = `/gekko16/users/${user}/${c.param}`;
   await ssm.send(new PutParameterCommand({
-    Name: name, Value: value, Type: 'SecureString', Overwrite: true,
-    Description: 'claude.ai subscription token for gekko16 (written by the user)',
+    Name: name, Value: value, Type: 'SecureString', Overwrite: true, Description: c.description,
   }));
   log(`${name} に SecureString で格納した（長さ ${value.length}）`);
 }
@@ -275,7 +289,7 @@ async function main() {
     case 'status': return status(args.user);
     case 'set-credential': return setCredential(args.user, args._[0]);
     default:
-      throw new Error('使い方: gekko16-connect.mjs up|down|terminate|status|set-credential claude-oauth --user <名前>');
+      throw new Error('使い方: gekko16-connect.mjs up|down|terminate|status|set-credential claude-oauth|github-pat --user <名前>');
   }
 }
 

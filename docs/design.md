@@ -6,7 +6,7 @@
 - **解くこと:** AI エージェントを使う開発で、誰が何をしたかを記録し、許可しない宛先への通信を止める。開発者は、いつもの VS Code と Claude Code を使える。
 - **採る方式:** 開発者 1 人に Lambda MicroVM を 1 台割り当て、中でブラウザ版の VS Code を動かす。Claude Code は Strands Box の中で動かし、通信を 1 件ずつ許可・拒否する。
 - **主な判断:** 置いただけでかかる費用を、出口の公開 IP 1 つに抑える。常時動くサーバーや専用の基盤を持たない（[代替案とトレードオフ](#6-代替案とトレードオフ)）。
-- **リスク:** Box はプレビュー版で、Lambda MicroVMs の中では追加の OS 権限 `ALL` を付けたときだけ動く。仕様が変わって動かなくなれば、1 人 1 台の EC2 に切り替える。作業環境の起動は、いまは CloudTrail で辿れない。
+- **リスク:** Box はプレビュー版で、Lambda MicroVMs の中では追加の OS 権限 `ALL` を付けたときだけ動く。仕様が変わって動かなくなれば、1 人 1 台の EC2 に切り替える。作業環境の起動は、CloudTrail のデータイベントを有効にしたときだけ辿れる。
 
 ## 1. 背景と範囲
 コーディングエージェントは、開発者の権限でコマンドを実行し、外部と通信する。エージェントが読んだファイルや Web ページに仕込まれた指示で、秘密情報が外へ送られうる。Claude Code の公式文書も、権限確認を省く設定では、届く範囲のものを攻撃者に持ち出されうると警告している（[Development containers](https://code.claude.com/docs/en/devcontainer)）。
@@ -84,7 +84,7 @@ Claude Code は、VS Code の統合ターミナルで `box run claude` として
 
 Claude Code の VS Code 拡張（チャット欄と差分の表示）も、本体を Box の中で動かして使える。拡張には、本体を起動するコマンドを差し替える設定 `claudeProcessWrapper` がある（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。ここにラッパー（`box-claude`）を指定する。ラッパーは、拡張が渡す本体のパスを捨て、`box run` で Box の中の本体を起動する。ブラウザ版の VS Code で、拡張のチャット欄が応答し、本体が Box の中で動いた。`box run` は、拡張と本体の間の標準入出力をそのまま中継した（[実験の記録](findings.md)）。
 
-`claudeProcessWrapper` は、利用者が変えられない Machine の設定としてイメージに焼き込む。設定を外して拡張を使うと、本体が Box の外で動き、ポリシーも認証情報の隠し方も効かなくなるからである。拡張が、ファイルの読み書きを本体に任せるか、拡張自身（Box の外）で行うかは、まだ確かめていない。
+`claudeProcessWrapper` は、利用者が変えられない Machine の設定としてイメージに焼き込む。設定を外して拡張を使うと、本体が Box の外で動き、ポリシーも認証情報の隠し方も効かなくなるからである。チャット欄から頼んだファイルの書き込みは、本体が Box の中で行った。プロジェクトの外への書き込みは、Box のファイルシステムが読み取り専用のため失敗した（[実験の記録](findings.md)）。
 
 Box は、自分以外のユーザーが持つプロファイルを読まない。そこで、root が持つ原本をイメージに置き、ラッパーが実行のたびに利用者のフォルダへ写して使う。毎回上書きするので、写しを書き換えても次の実行で原本に戻る。ただし、利用者が `box run` を直接使えば、緩めたポリシーで動かせる（[8 節](#8-リスクと対策)）。
 
@@ -102,7 +102,7 @@ Box は、エージェントを Linux の名前空間と seccomp で囲む。外
 | 設定 | 内容 |
 |---|---|
 | 宛先 | 推論先（5-5）、GitHub、パッケージの置き場所など、プロジェクトが許可するものだけを書く |
-| 認証情報 | 推論の認証情報は、ゲートウェイが Box の外で付ける。エージェントには偽の値だけが見える |
+| 認証情報 | 推論の認証情報と GitHub の PAT は、ゲートウェイが Box の外で付ける。エージェントには偽の値だけが見える |
 | メタデータ | IMDS（169.254.169.254）への通信を `forbid` で禁じる |
 | 移行 | 試行中は `log_only` で判定だけを記録し、誤検知を減らしてから `enforce` に切り替える |
 | そろえ方 | プロファイルと pack（Box の設定とポリシーをまとめた部品）を Git で管理し、MicroVM のイメージに焼き込む |
@@ -120,9 +120,9 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 | Anthropic API（Claude Console） | API キー（`ANTHROPIC_API_KEY`） | `api.anthropic.com` |
 | Amazon Bedrock | MicroVM の実行ロール（`CLAUDE_CODE_USE_BEDROCK=1`） | `bedrock-runtime.<リージョン>.amazonaws.com` |
 
-宛先は、Claude Code の通信の要件の文書による（[ネットワーク](https://code.claude.com/docs/en/network-config)）。ログインの画面（`claude.ai` など）は、開発者の PC のブラウザで開くため、MicroVM の許可リストには加えない。Claude Code が送る利用統計は、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` で止め、宛先を増やさない。
+宛先は、Claude Code の通信の要件の文書による（[ネットワーク](https://code.claude.com/docs/en/network-config)）。ログインの画面（`claude.ai` など）は、開発者の PC のブラウザで開くため、MicroVM の許可リストには加えない。Claude Code が送る利用統計は、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` で止め、宛先を増やさない。この設定がない実験では、本体が外部のテレメトリの宛先へ送ろうとし、Box が拒否した（[実験の記録](findings.md)）。
 
-認証情報の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが外へ出る要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。gekko_15 では、claude.ai のトークンをこの形で渡し、Box の中の値が本物と違うことを確かめた。Box には、claude.ai のプランで推論する pack（`@box/claude-subscription`）がある。
+認証情報の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが外へ出る要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。MicroVM の中でも、claude.ai のトークンと GitHub の PAT をこの形で渡し、Box の中の値が本物と違うことを確かめた（[実験の記録](findings.md)）。Box には、claude.ai のプランで推論する pack（`@box/claude-subscription`）がある。
 
 このため、Box の中で `/login` をしない。`/login` は Box の中に本物の資格情報を書き、エージェントが読めてしまうからである。トークンや API キーは、開発者が自分の PC で発行し、自分専用の Parameter Store の暗号化パラメータに置く。手順は次のとおり。
 
@@ -143,12 +143,12 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 
 | ログ | 分かること | 利用者との結び付け |
 |---|---|---|
-| CloudTrail | AWS API の呼び出し。MicroVM の起動とトークンの発行は、管理イベントに残らなかった | IAM Identity Center の利用者のロールとセッション名 |
-| Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール | 利用者名を入れたログストリーム |
+| CloudTrail | AWS API の呼び出し。MicroVM の起動とトークンの発行は、データイベントで残す | IAM Identity Center の利用者のロールとセッション名 |
+| Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール。Claude Code の操作（ツールの名前と成否。プロンプトの本文は伏せ字） | 利用者名を入れたログストリーム |
 | Bedrock の呼び出しログ（Bedrock を選んだ場合） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
 | DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 結び付かない。送信元はコネクタの ENI の IP で、コネクタを共有する MicroVM で同じになる（[実験の記録](findings.md)） |
 
-MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、終了（`TerminateMicrovm`）は、CloudTrail の管理イベントに 1 件も残らなかった。一方で、`GetMicrovm` やイメージの作成は残った（[実験の記録](findings.md)）。このため、誰が作業環境を起動し、入口のトークンを発行したかを、いまは CloudTrail で辿れない。データイベントとして記録できるかは、確かめていない。代わりの手がかりは、MicroVM のログに残る run の合図（利用者名と MicroVM の ID）である。ただし、利用者名は起動した人が渡す値で、IAM で確かめた主体ではない。実行ロールを `iam:PassRole` の条件で本人のものに限れば、実行ロールの名前から利用者を辿れる見込みである（推定）。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。gekko_15 でも、この形で送った。
+MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、一時停止、再開、終了は、CloudTrail のデータイベントである。既定の管理イベントには残らず、trail で資源の型 `AWS::Lambda::MicrovmImage` のデータイベントを有効にしたときだけ残る（[Lambda MicroVMs の監視](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html)）。有効にすると、SSO の利用者のセッション名つきで、約 5 分後に届いた。入口のトークンの値と、起動の引数の利用者名は伏せられる。どの利用者の環境かは、記録の実行ロールの ARN（`gekko16-exec-<利用者>`）で分かる（[実験の記録](findings.md)）。実行ロールを `iam:PassRole` の条件で本人のものに限れば、他人の実行ロールで起動することも防げる（推定。PoC で確かめる）。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。署名には MicroVM の実行ロールを使い、本人のログストリームにだけ書ける権限を与える。MicroVM の中で、この形で送れることを確かめた（[実験の記録](findings.md)）。
 
 記録の厚さは、推論の契約によって違う。Bedrock を選ぶと、AWS の中に呼び出しログが残り、IAM で統制できる。ほかの契約では、モデル呼び出しの記録は各社の管理画面にあり、AWS の中には残らない。どの契約でも、Box の判定記録には、推論先への要求と、その許可・拒否が残る。記録を AWS の中で完結させたいプロジェクトは、Bedrock を選ぶ。
 
@@ -218,13 +218,13 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | Box の仕様が変わる（プレビュー版） | 設定やポリシーが動かなくなる | 版を固定し、更新はイメージの作り直しで行う |
 | Box と EFS のマウントに、追加の OS 権限（`ALL`）が要る。権限なしでは、Box は `/proc` を作れず起動しない（[実験の記録](findings.md)） | MicroVM の中の制限が緩む | 利用者どうしは VM で隔てられたまま。エージェントは Box の中に閉じ、マウントは Box の外で行う |
 | Box の中でポートを開けない | 開発サーバーを Box の中で動かせない | 画面を確かめる作業は、Box の外で人が行う（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)） |
-| エージェント自身のファイル操作は、ポリシーの判定外 | 見せたディレクトリの中は読み書きされる | プロジェクトのディレクトリだけを見せ、`.env` や鍵を置かない |
+| Claude Code 自身のファイル操作（Write、Read）は、ポリシーの判定外で、判定記録にも残らない | 見せたディレクトリの中は読み書きされ、その記録は Box に残らない | プロジェクトに `.env` や鍵を置かない。プロジェクトの外は、Box がエージェントに見せないことを確かめた（[実験の記録](findings.md)） |
 | 社内の独自 CA を足せない（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)） | 社内の CA で署名したホストに、Box の中から届かない | Box の外で取得したものをエージェントに渡す。gekko_15 でも、この形をとった |
 | IP を直接指定した通信 | Box の外では止まらない | 厳しく止める必要が出たら、Network Firewall を足す |
 | 判定記録の送信の失敗 | 再送されず、記録が失われる（[テレメトリ](https://github.com/strands-agents/box/blob/main/docs/user/telemetry.md)） | 書き込みの失敗を、Box の出力で監視する |
 | MicroVM の寿命（最長 8 時間） | EFS の外に置いたものが消える | 作業ディレクトリを EFS に置く。EFS がマウントできなければ、こまめに GitHub に push する運用に戻る |
 | 公開 IP を持つ ENI | インターネットから届くアドレスを持つ | セキュリティグループに受信のルールを置かない |
-| MicroVM の起動とトークンの発行が、CloudTrail の管理イベントに残らない（[実験の記録](findings.md)） | 誰が作業環境を起動し、入口を開いたかを、CloudTrail で辿れない | データイベントで記録できるかを確かめる。実行ロールを本人のものに限り、MicroVM のログの run の合図と合わせて辿る |
+| MicroVM の起動とトークンの発行が、CloudTrail のデータイベントでしか残らない（[実験の記録](findings.md)） | trail の設定を外すと、誰が作業環境を起動し、入口を開いたかを辿れない | trail を基盤のスタックに含め、データイベントを有効にしておく |
 | 利用者が、自分の Box のポリシーを書き換えられる | 利用者が意図して `box run` を直接使えば、緩めたポリシーでエージェントを動かせる | ラッパーが毎回原本で上書きする。DNS Firewall の許可リストは利用者には変えられない。エージェント自身は、Box の規則でプロファイルを書き換えられない |
 | 拡張は、1 回のチャットで本体を複数起動する | Box の実行が同時に増え、MicroVM のメモリを使う | イメージの最低メモリを 4 GB にした。PoC で使い方に応じて測る |
 | DNS のログから利用者を辿れない | 名前解決の記録が、利用者に結び付かない | 利用者は、Box の判定記録と CloudTrail で辿る。DNS でも辿る必要があれば、利用者ごとにコネクタを分ける（公開 IP も利用者ごとに要る） |
@@ -235,7 +235,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 新しく作るため、既存からの移行はない。展開は、次の順に進める。
 
 1. Box と EFS が Lambda MicroVM の中で動くことを確かめる。`ALL` の権限で動くことを確かめた（[実験の記録](findings.md)）。
-2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせること、拡張がログインの画面を出さないことを確かめた（[実験の記録](findings.md)）。Box の中から GitHub に push できることは、次に確かめる。
+2. 1 人分の MicroVM のイメージを作り、接続用プロキシからブラウザで VS Code を開けることを確かめる。VS Code 拡張を Box の中で動かせること、拡張がログインの画面を出さないことを確かめた（[実験の記録](findings.md)）。Box の中から GitHub に push でき、PAT がエージェントに見えないことも確かめた（[実験の記録](findings.md)）。
 3. Box のポリシーを `log_only` で動かし、許可リストを固める。
 4. 許可しない宛先への通信が止まること、4 つのログから利用者を辿れることを試験する。
 5. VS Code Server のライセンスを法務に確かめ、UI を決める。
@@ -246,9 +246,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 ## 10. 未決事項
 - **この設計の承認までに:** PoC の期間（2〜4 週間の見込み。推定）と、PoC に参加するプロジェクト。
 - **実装の間に:**
-  - Box の中から GitHub に push できるか。PAT を Box のゲートウェイだけに持たせられるか
-  - MicroVM の起動とトークンの発行を、CloudTrail のデータイベントなどで記録できるか
   - 利用者ごとに実行ロールを絞る IAM の条件と、Identity Center のタグの渡し方
   - EFS の watchdog なしで、8 時間に近い利用でマウントが続くか
-  - 拡張が、ファイルの読み書きを本体（Box の中）に任せるか
+  - 判定記録とデータイベントの保存期間と、読める人の範囲
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。

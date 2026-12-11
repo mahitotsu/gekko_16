@@ -4,10 +4,10 @@
 
 ## 要旨
 - **Box と EFS は、追加の OS 権限 `ALL` を付けた MicroVM でだけ動いた（実験 1・2）。** 権限を付けない MicroVM では、root でも Box が起動せず、EFS もマウントできなかった。
-- **ブラウザの VS Code から、Box の中の Claude Code を使えた（実験 4）。** ターミナルでも拡張のチャット欄でも、claude.ai のプランのトークンで推論でき、ログインの画面は出なかった。
-- **実行中の作業環境は、Microsoft のドメインに届かなくても動いた。** VS Code のサーバーと拡張は、ビルドのときに焼き込める。
-- **MicroVM の起動と入口のトークンの発行は、CloudTrail の管理イベントに残らなかった。** 誰が作業環境を起動したかを、CloudTrail だけでは辿れない。
-- **DNS Firewall のログでも、利用者を見分けられない。** 送信元が、コネクタの ENI の IP になるためである。
+- **ブラウザの VS Code から、Box の中の Claude Code を使えた（実験 4）。** ターミナルでも拡張のチャット欄でも、claude.ai のプランのトークンで推論でき、ログインの画面は出なかった。VS Code のサーバーと拡張はビルドのときに焼き込め、実行中は Microsoft のドメインに届かなくても動いた。
+- **Box の中から GitHub に push でき、PAT は Box の中に見えなかった（実験 5）。** claude.ai のトークンも同じく、Box の中には本物と違う値だけが見えた。
+- **MicroVM の起動と入口のトークンの発行は、CloudTrail のデータイベントでだけ記録できる（実験 4・5）。** 既定の管理イベントには残らない。データイベントを有効にすると、SSO の利用者のセッション名つきで残った。
+- **Box の判定記録は、利用者ごとに CloudWatch Logs へ送れた（実験 5）。** 通信と Box のシェルの操作が残る。Claude Code 自身のファイル操作は、判定の対象にならない。DNS Firewall のログでは、利用者を見分けられない（送信元が、コネクタの ENI の IP になる）。
 
 ## 実験 1・2（2026-12-10）
 ### 条件
@@ -89,7 +89,7 @@ API は AWS MCP の `run_script`（boto3）で呼んだ。主な呼び出しは�
 | 4-4 | Box の中から GitHub に push する | 未実施。次回に行う |
 | 4-5 | CloudTrail で、起動とトークンの発行の主体を見る | 不合格。`RunMicrovm`、`CreateMicrovmAuthToken`、`TerminateMicrovm` は、LookupEvents に 1 件も残らなかった |
 
-4-2 の合格の条件のうち、MicroVM の中で「Box の中のトークンが偽の値である」ことは確かめていない。手元の x86 の WSL では、同じプロファイルで、エージェントに `sk-ant-oat01-` で始まる偽の値だけが見えた。
+4-2 の合格の条件のうち、MicroVM の中で「Box の中のトークンが偽の値である」ことは、実験 5 の 5-4 で確かめた。4-4 は実験 5 の 5-1 で、4-5 の起動の記録は 5-3 で、それぞれ確かめた。
 
 ### 途中で直したこと
 - **ランチャーの PATH:** Lambda がランチャーに渡す PATH には `/usr/sbin` がなく、`runuser` が見つからなかった。serve-web が起動せず、ready のフックが応答しないため、イメージのビルドが失敗した。CloudFormation の失敗は「did not stabilize」とだけ出て、原因はビルドのログにしかなかった。
@@ -110,3 +110,38 @@ API は AWS MCP の `run_script`（boto3）で呼んだ。主な呼び出しは�
 2. 利用者が、[接続用プロキシの README](../proxy/README.md) の手順で、トークンを格納し、`up` でつなぐ。
 3. ブラウザで `http://localhost:8000` を開き、ターミナルとチャット欄を試す。
 
+## 実験 5（2026-12-11）
+### 条件
+実験 4 のスタックに、次の 3 つを足した（[infra/](../infra/)、[image/](../image/)）。イメージは版 3.0 になった。
+- **判定記録の送り先:** ロググループ `/gekko16/box` と、利用者ごとのストリーム。実行ロールは、本人のストリームにだけ書ける。Box のプロファイルの `[telemetry.cloudwatch_logs]` に、`secret.ref = "aws://"`（MicroVM の実行ロール）を書いた。
+- **GitHub の経路:** プロファイルの `[egress.github]` で、`github.com` への git の要求に、ゲートウェイが PAT を basic 認証で付ける。PAT は、利用者が [接続用プロキシ](../proxy/README.md) の `set-credential github-pat` で Parameter Store に格納した。検証用の private リポジトリだけに Contents の読み書きを許す fine-grained PAT を使った。
+- **CloudTrail の trail:** 資源の型 `AWS::Lambda::MicrovmImage` のデータイベントだけを、S3 と CloudWatch Logs（`/gekko16/cloudtrail`）に送る。型は [Lambda MicroVMs の監視の文書](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html) による。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| 5-1 | チャット欄から、検証用のリポジトリへ clone、commit、push | 合格。push が通り、判定記録に `github.com` への許可が残った |
+| 5-2 | Box の判定記録を CloudWatch Logs に送る | 合格。通信の許可・拒否、Box の起動と停止、Claude Code の操作の記録が、利用者のストリームに届いた |
+| 5-3 | 起動とトークンの発行を CloudTrail で辿る | 合格。`RunMicrovm` と `CreateMicrovmAuthToken` が、データイベントとして、SSO の利用者のセッション名つきで残った |
+| 5-4 | Box の中のトークンが偽の値か | 合格。claude.ai のトークンと PAT のどちらも、Box の中と外でハッシュが違った |
+| 5-5 | Box の中から、プロジェクトの外へ書けないか | 合格。シェルでの書き込みはポリシーで拒否され、判定記録に残った。Write ツールでの書き込みは、読み取り専用のファイルシステムで失敗し、判定記録には残らなかった |
+
+5-4 では、値を表示せずに比べるため、同じ値から同じハッシュを出すコマンドを、Box の中と外で実行した。Box の中では `sha256sum` の実行が既定の拒否で止まったため、実行を許された `git hash-object` を使った。
+
+### ほかに分かったこと
+- **Claude Code 自身のファイル操作は、Box のポリシーの判定を通らない。** Write ツールと Read ツールは、判定記録に何も残さなかった。守りは、Box がエージェントに見せるファイルシステムが担っていた。
+- **エージェントから見えるのは、プロジェクトと Box の保存領域だけだった。** Read ツールでは、次のファイルがどれも「存在しない」と返った。シェルの `ls /` と `ls /home/dev` は、`fs:read` の既定の拒否として判定記録に残った。`/etc` への Write ツールの書き込みは、読み取り専用のファイルシステムで失敗した。Glob ツールはこの環境の Claude Code になく、ディレクトリの一覧は取れなかった。
+  - `/etc/gekko16/session.json`（作業環境の設定）
+  - `/etc/passwd`
+  - `/home/dev/.config/gekko16/box/profile.toml`（Box のプロファイルの写し）
+  - `/opt/gekko16/box/profile.toml`（その原本）
+  - `/home/dev/.vscode-server/data/Machine/settings.json`（VS Code の Machine の設定）
+- **判定記録に、プロンプトの本文は残らない。** Claude Code の操作の記録の `prompt` は `<REDACTED>` で、文字数だけが残った。ツールの記録には、ツールの名前、許可の判断、成否、入出力の大きさが残り、コマンドの本文は残らなかった。
+- **Claude Code の本体は、外部のテレメトリの宛先（`http-intake.logs.us5.datadoghq.com`）へ送ろうとした。** Box が許可リストにない宛先として拒否し、記録に残した。
+- **データイベントの記録は、CloudTrail に届くまで約 5 分かかった。** 入口のトークンの値と、起動の引数の `runHookPayload` は、`HIDDEN_DUE_TO_SECURITY_REASONS` に伏せられた。どの利用者の環境かは、記録の実行ロールの ARN で分かる。
+- **ローカルの判定記録（`records.jsonl`）も残る。** CloudWatch への送り先を足しても、Box は実行ごとの記録をファイルに書き続ける。
+
+### 再現の手順
+1. `cd infra && npx cdk deploy -c users=<利用者名>` で、基盤を更新する。
+2. 利用者が、[接続用プロキシの README](../proxy/README.md) の手順で PAT を格納し、`terminate` の後に `up` で新しいイメージの MicroVM を起動する。
+3. チャット欄で、clone、commit、push と、プロジェクトの外への書き込みを頼む。CloudWatch Logs の `/gekko16/box` と `/gekko16/cloudtrail` で記録を見る。

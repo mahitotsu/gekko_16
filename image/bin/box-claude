@@ -4,8 +4,9 @@
 #   それは捨て、Box のプロファイルが指す本体（拡張と同じ版）を使う。
 # - ターミナルからは、`box-claude -p "こんにちは"` のように Claude Code の引数だけを渡して使う。
 # - プロファイルは、root が持つ原本の写しを使う（下の install）。
-# - 本物のトークンは、実行のたびに実行ロールで Parameter Store から読み、box run の環境にだけ渡す。
-#   ディスクには書かない。Box の中のエージェントには、偽の値だけが見える。
+# - 本物のトークン（claude.ai と GitHub の PAT）は、実行のたびに実行ロールで Parameter Store から読み、
+#   box run の環境にだけ渡す。ディスクには書かない。Box の中のエージェントには、偽の値だけが見える。
+# - GitHub の PAT がなければ、プロファイルから github の経路を消して動く。
 set -euo pipefail
 
 if [ $# -ge 1 ] && [[ "$1" == */claude ]] && [ -x "$1" ]; then
@@ -18,11 +19,17 @@ if [ ! -r "$SESSION" ]; then
   exit 1
 fi
 
-read -r PARAM REGION < <(python3 -I -c '
+read -r USER_NAME PARAM REGION < <(python3 -I -c '
 import json, sys
 s = json.load(open(sys.argv[1]))
-print(s["claudeTokenParameter"], s["region"])
+print(s["user"], s["claudeTokenParameter"], s["region"])
 ' "$SESSION")
+# ランチャーが形を確かめた値だが、sed に渡す前にもう一度確かめる
+if ! [[ "$USER_NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+  echo "box-claude: session.json の利用者名の形が正しくない" >&2
+  exit 1
+fi
+GITHUB_PARAM="/gekko16/users/$USER_NAME/github-pat"
 
 ERR=$(mktemp)
 if ! TOKEN=$(aws ssm get-parameter --region "$REGION" --name "$PARAM" --with-decryption \
@@ -36,10 +43,25 @@ rm -f "$ERR"
 
 export CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"
 unset TOKEN
+
+if PAT=$(aws ssm get-parameter --region "$REGION" --name "$GITHUB_PARAM" --with-decryption \
+      --query Parameter.Value --output text 2>/dev/null); then
+  export GIT_GITHUB="x-access-token:$PAT"
+  KEEP_GITHUB=1
+else
+  echo "box-claude: $GITHUB_PARAM を読めないので、GitHub への経路なしで動く" >&2
+  KEEP_GITHUB=0
+fi
+unset PAT
 export PATH=/usr/local/bin:/usr/bin:/bin
 # Box は、自分以外のユーザーが持つプロファイルを読まない。root が持つ原本を、実行のたびに利用者のフォルダへ写す。
 # 毎回上書きするので、写しを書き換えても次の実行で原本に戻る
 PROFILE_DIR="$HOME/.config/gekko16/box"
 install -d -m 0700 "$PROFILE_DIR"
-install -m 0600 /opt/gekko16/box/profile.toml /opt/gekko16/box/policy.dw "$PROFILE_DIR/"
+install -m 0600 /opt/gekko16/box/policy.dw "$PROFILE_DIR/"
+SED_ARGS=(-e "s/@USER@/$USER_NAME/g")
+if [ "$KEEP_GITHUB" = 0 ]; then
+  SED_ARGS+=(-e '/^# BEGIN github$/,/^# END github$/d')
+fi
+( umask 077; sed "${SED_ARGS[@]}" /opt/gekko16/box/profile.toml > "$PROFILE_DIR/profile.toml" )
 exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "$@"

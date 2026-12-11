@@ -2,12 +2,14 @@
 import * as path from 'node:path';
 import {
   Aws, CfnOutput, RemovalPolicy, Stack, Tags,
+  aws_cloudtrail as cloudtrail,
   aws_ec2 as ec2,
   aws_efs as efs,
   aws_iam as iam,
   aws_lambda as lambda,
   aws_logs as logs,
   aws_route53resolver as r53r,
+  aws_s3 as s3,
   aws_s3_assets as assets,
   aws_ssm as ssm,
 } from 'aws-cdk-lib';
@@ -56,6 +58,10 @@ export class WorkspaceStack extends Stack {
     const microvmLogs = new logs.LogGroup(this, 'MicrovmLogs', {
       logGroupName: '/gekko16/microvm', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
     });
+    // Box の判定記録。利用者ごとのストリームに、本人の実行ロールだけが書く
+    const boxLogs = new logs.LogGroup(this, 'BoxLogs', {
+      logGroupName: '/gekko16/box', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
+    });
     const dnsLogs = new logs.LogGroup(this, 'DnsLogs', {
       logGroupName: '/gekko16/dns', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
     });
@@ -97,6 +103,13 @@ export class WorkspaceStack extends Stack {
         description: `gekko16 MicroVM execution role for ${user}`,
       });
       role.addToPolicy(logsStatement);
+      const boxStream = new logs.LogStream(this, `BoxStream-${user}`, {
+        logGroup: boxLogs, logStreamName: user, removalPolicy: RemovalPolicy.DESTROY,
+      });
+      role.addToPolicy(new iam.PolicyStatement({
+        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        resources: [`arn:${Aws.PARTITION}:logs:${Aws.REGION}:${Aws.ACCOUNT_ID}:log-group:${boxLogs.logGroupName}:log-stream:${user}`],
+      }));
       role.addToPolicy(new iam.PolicyStatement({
         actions: ['ssm:GetParameter'],
         resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter/gekko16/users/${user}/*`],
@@ -247,6 +260,57 @@ export class WorkspaceStack extends Stack {
         description: `gekko16 workspace config for ${user} (no secrets)`,
       });
     }
+
+    // ---- 起動の記録。RunMicrovm、CreateMicrovmAuthToken などは CloudTrail のデータイベントで、既定では残らない。
+    //      MicroVM のイメージ（資源の型 AWS::Lambda::MicrovmImage）のデータイベントだけを、S3 と CloudWatch Logs に送る
+    const trailBucket = new s3.Bucket(this, 'TrailBucket', {
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      removalPolicy: RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+    const trailName = 'gekko16-microvm';
+    const trailArn = `arn:${Aws.PARTITION}:cloudtrail:${Aws.REGION}:${Aws.ACCOUNT_ID}:trail/${trailName}`;
+    const fromThisTrail = { StringEquals: { 'aws:SourceArn': trailArn } };
+    trailBucket.addToResourcePolicy(new iam.PolicyStatement({
+      principals: [new iam.ServicePrincipal('cloudtrail.amazonaws.com')],
+      actions: ['s3:GetBucketAcl'], resources: [trailBucket.bucketArn], conditions: fromThisTrail,
+    }));
+    trailBucket.addToResourcePolicy(new iam.PolicyStatement({
+      principals: [new iam.ServicePrincipal('cloudtrail.amazonaws.com')],
+      actions: ['s3:PutObject'],
+      resources: [trailBucket.arnForObjects(`AWSLogs/${Aws.ACCOUNT_ID}/*`)],
+      conditions: { StringEquals: { 's3:x-amz-acl': 'bucket-owner-full-control', 'aws:SourceArn': trailArn } },
+    }));
+    const trailLogs = new logs.LogGroup(this, 'TrailLogs', {
+      logGroupName: '/gekko16/cloudtrail', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const trailLogsRole = new iam.Role(this, 'TrailLogsRole', {
+      assumedBy: new iam.ServicePrincipal('cloudtrail.amazonaws.com'),
+    });
+    trailLogsRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['logs:CreateLogStream', 'logs:PutLogEvents'], resources: [`${trailLogs.logGroupArn}`],
+    }));
+    const trail = new cloudtrail.CfnTrail(this, 'MicrovmTrail', {
+      trailName,
+      isLogging: true,
+      s3BucketName: trailBucket.bucketName,
+      cloudWatchLogsLogGroupArn: trailLogs.logGroupArn,
+      cloudWatchLogsRoleArn: trailLogsRole.roleArn,
+      isMultiRegionTrail: false,
+      includeGlobalServiceEvents: false,
+      enableLogFileValidation: true,
+      advancedEventSelectors: [{
+        name: 'Lambda MicroVM data events',
+        fieldSelectors: [
+          { field: 'eventCategory', equalTo: ['Data'] },
+          { field: 'resources.type', equalTo: ['AWS::Lambda::MicrovmImage'] },
+        ],
+      }],
+    });
+    trail.node.addDependency(trailBucket.policy!);
+    trail.node.addDependency(trailLogsRole);
 
     new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
     new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });

@@ -19,6 +19,12 @@
 
 トークンは `/gekko16/users/<利用者名>/claude-oauth-token` に、SecureString で入る。MicroVM の中では、Box のゲートウェイだけが本物を使い、AI エージェントには偽の値が見える。
 
+## GitHub に push する（任意）
+1. GitHub で、push 先のリポジトリだけに Contents の読み書きを許す fine-grained PAT を作る。
+2. `node gekko16-connect.mjs set-credential github-pat` を実行し、PAT を貼り付けて Enter を押す。入力は画面に出ない。
+
+PAT は `/gekko16/users/<利用者名>/github-pat` に、SecureString で入る。Box のゲートウェイが、`github.com` への git の要求にだけ付ける。PAT を格納しなければ、Box の中から `github.com` には届かない。
+
 ## 使う
 | したいこと | コマンド |
 |---|---|

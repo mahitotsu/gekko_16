@@ -17,5 +17,24 @@ claude.import-hooks = "false"
 claude.import-memory = "false"
 agent.skip-permissions = "false"
 
+# 判定記録を CloudWatch Logs にも送る。資格情報は MicroVM の実行ロール（既定の連鎖、Box の外で署名）。
+# log_stream の @USER@ は、ラッパーが写すときに利用者名へ置き換える
+[telemetry.cloudwatch_logs]
+kind = "cloudwatch_logs"
+region = "ap-northeast-1"
+log_group = "/gekko16/box"
+log_stream = "@USER@"
+secret.ref = "aws://"
+
+# BEGIN github
+# git の push と pull。本物の PAT は Box のゲートウェイだけが持ち、github.com への要求に basic 認証で付ける。
+# PAT が Parameter Store にないとき、ラッパーはこの節を消す
+[egress.github]
+destinations = ["github.com"]
+secret.ref = "env://GIT_GITHUB"
+secret.placement = "basic_auth"
+secret.inject = "always"
+# END github
+
 [profile]
 name = "gekko16"
