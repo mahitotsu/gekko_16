@@ -217,7 +217,6 @@ def on_run(body):
         "microvmId": microvm_id,
         "fileSystemId": fs,
         "accessPointId": ap,
-        "claudeTokenParameter": f"/gekko16/users/{user}/claude-oauth-token",
     }
     os.makedirs("/etc/gekko16", exist_ok=True)
     tmp = SESSION + ".tmp"

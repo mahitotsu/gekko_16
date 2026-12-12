@@ -214,10 +214,11 @@ html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 <tr><td>起動と更新</td><td>SQS FIFO、Lambda、EventBridge Scheduler</td></tr>
 <tr><td>作業環境</td><td>Lambda MicroVMs、VS Code（<code>code serve-web</code>）</td></tr>
 <tr><td>AI の隔離</td><td>Strands Box（プレビュー版）</td></tr>
+<tr><td>推論</td><td>Amazon Bedrock（Claude Haiku 4.5。日本国内で推論）</td></tr>
 <tr><td>出口</td><td>VPC_EGRESS コネクタ（公開 IP 1 つ）、Route 53 Resolver DNS Firewall</td></tr>
 <tr><td>作業ディレクトリ</td><td>Amazon EFS（利用者ごとのアクセスポイント）</td></tr>
 <tr><td>鍵の保管</td><td>Parameter Store、AWS KMS（専用の鍵 1 つ）</td></tr>
-<tr><td>記録</td><td>CloudWatch Logs、CloudTrail、Bedrock の呼び出しログ</td></tr>
+<tr><td>記録</td><td>CloudWatch Logs、CloudTrail</td></tr>
 </tbody></table></div></div></details><details class="tech"><summary>入口: 本人の作業環境にだけ届く<span>CloudFront と短命のトークン</span></summary><div class="body"><div class="inner">
 <p>MicroVM の URL に届くには、IAM で発行する認証トークンを、すべての要求のヘッダー（<code>X-aws-proxy-auth</code>）に付ける必要があります。トークンの有効期限は最長 60 分です。ブラウザは自分でこのヘッダーを足せないので、URL を知られても直接は入れません。</p>
 <p>そこで、CloudFront を入口に置きます。</p>
@@ -241,7 +242,7 @@ html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 <p>VS Code の Claude Code 拡張には、本体を起動するコマンドを差し替える設定 <code>claudeProcessWrapper</code> があります。ここに、Box の中で本体を起動するラッパーを指定し、利用者が変えられない Machine の設定としてイメージに焼き込みます。</p>
 <h3>Box の外にも、もう 1 枚の壁を置く</h3>
 <p>MicroVM の通信は VPC を通し、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにします。セキュリティグループで、出口のポートも 443（HTTPS）と 2049（EFS）に絞ります。人がターミナルで動かすコマンドや VS Code の拡張の通信も、名前解決を経るものはここで止まります。</p></div></div></details><details class="tech"><summary>鍵は、AI にも管理者にも見えない<span>Cognito の ID プールと KMS</span></summary><div class="body"><div class="inner">
-<p>Claude のトークンと GitHub の PAT は、開発者が設定の画面で登録し、本人専用の Parameter Store に暗号化して置きます。</p>
+<p>Claude の推論は Amazon Bedrock で行い、作業環境の実行ロールで署名します。このため、Claude の鍵はありません。開発者が登録する鍵は GitHub の PAT だけで、本人専用の Parameter Store に暗号化して置きます。</p>
 <figure><div><a href="assets/seq-secret.svg" target="_blank" rel="noopener"><img src="assets/seq-secret.svg" alt="秘密の格納と復号の流れ。画面の Lambda は本人の ID トークンを ID プールで資格情報に換えて書き、作業環境は本人の実行ロールで復号して読む" loading="lazy"></a></div><figcaption>鍵の格納と復号の流れ（図を押すと、原寸で開きます）</figcaption></figure>
 <ul>
 <li><b>書けるのは本人のパスだけ:</b> ID プールが利用者名を資格情報のタグに写し、IAM が書き込みを <code>/gekko16/users/${aws:PrincipalTag/username}/</code> の下に限ります。画面の Lambda 自身には書く権限がありません。</li>
@@ -259,7 +260,7 @@ html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 <table><thead><tr><th>記録</th><th>分かること</th><th>利用者の辿り方</th></tr></thead><tbody>
 <tr><td>Strands Box の判定記録</td><td>AI の通信と操作の許可・拒否、当たったルール</td><td>利用者ごとのログストリーム</td></tr>
 <tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動、鍵の登録と復号</td><td>SourceIdentity、ロール名、タグ</td></tr>
-<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（Bedrock を選んだ場合）</td><td>利用者ごとの実行ロール</td></tr>
+<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（設定はこれから）</td><td>利用者ごとの実行ロール</td></tr>
 <tr><td>DNS Firewall のログ</td><td>名前解決と、止めたドメイン</td><td>辿れない（出口を共有するため）</td></tr>
 </tbody></table>
 <p class="src">Box の文書は、MicroVM の中に残る記録を改ざん防止の監査ログではないとしています。このため、判定記録は CloudWatch Logs へすぐ送ります。作業環境の起動は、CloudTrail のデータイベントを有効にしたときだけ残ります。</p></div></div></details></div></section>
@@ -270,7 +271,7 @@ html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 <li>ブラウザだけで、2 人が別々の作業環境を使え、互いの資源にアクセスできない。</li>
 <li>チャット欄とターミナルの Claude Code が、ログインの画面なしで応答する。</li>
 <li>AI の許可していない通信、コマンド、プロジェクトの外への書き込みが止まり、記録に残る。</li>
-<li>Claude と GitHub の鍵は、AI から見えない。保管した鍵は、管理者も復号できない。</li>
+<li>GitHub の鍵は、AI から見えない。保管した鍵は、管理者も復号できない。</li>
 <li>止めた操作と作業環境の起動は、誰の操作かが分かる形で記録に残る。</li>
 <li>作業ディレクトリは、作業環境を作り直しても残る。</li>
 </ul>
@@ -293,7 +294,7 @@ html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 <div><b>育てること</b><span>許可リストを、プロジェクトに合わせて整えます。最初は止めずに記録だけをとり、誤って止める宛先を減らしてから、止める設定に切り替えます。</span></div>
 <div><b>測ること</b><span>使った量に応じた費用です。置いておくだけなら、月に数ドル（出口の IP アドレスと KMS の鍵）で済みます。</span></div>
 </div>
-<p>用意するのは、参加する開発者と、使うリポジトリです。Claude の契約は、個人の Pro や Max のプランでも始められます。</p></section>
+<p>用意するのは、参加する開発者と、使うリポジトリです。Claude は会社の AWS アカウントの Bedrock で動くので、別の契約は要りません。</p></section>
 
 <section class="closing"><svg class="gecko " viewBox="0 0 200 260" width="72" height="94" aria-hidden="true"><g class="g-tail" fill="none" stroke-linecap="round"><path d="M100 160 C 100 200, 96 226, 116 236 C 136 246, 156 234, 150 218 C 146 207, 134 210, 136 220" stroke="#6F6A61" stroke-width="17"/><path d="M100 160 C 100 200, 96 226, 116 236 C 136 246, 156 234, 150 218 C 146 207, 134 210, 136 220" stroke="#D4D0C8" stroke-width="11"/></g><g fill="none" stroke-linecap="round"><path d="M82 90 L54 74 M118 90 L146 74 M84 152 L56 170 M116 152 L144 170" stroke="#6F6A61" stroke-width="14"/><path d="M82 90 L54 74 M118 90 L146 74 M84 152 L56 170 M116 152 L144 170" stroke="#D4D0C8" stroke-width="8"/></g><g fill="#D4D0C8" stroke="#6F6A61" stroke-width="2.5"><circle cx="46" cy="74" r="5.5"/><circle cx="48" cy="65" r="5.5"/><circle cx="56" cy="63" r="5.5"/><circle cx="154" cy="74" r="5.5"/><circle cx="152" cy="65" r="5.5"/><circle cx="144" cy="63" r="5.5"/><circle cx="47" cy="170" r="5.5"/><circle cx="49" cy="179" r="5.5"/><circle cx="57" cy="181" r="5.5"/><circle cx="153" cy="170" r="5.5"/><circle cx="151" cy="179" r="5.5"/><circle cx="143" cy="181" r="5.5"/></g><ellipse cx="100" cy="118" rx="24" ry="48" fill="#D4D0C8" stroke="#6F6A61" stroke-width="3"/><g fill="none" stroke="#B3ADA2" stroke-width="3" stroke-linecap="round"><path d="M87 98 Q100 104 113 98"/><path d="M85 118 Q100 124 115 118"/><path d="M87 138 Q100 144 113 138"/></g><ellipse cx="100" cy="52" rx="30" ry="25" fill="#D4D0C8" stroke="#6F6A61" stroke-width="3"/><ellipse cx="84" cy="62" rx="5" ry="3" fill="#E9A9A0" opacity="0.6"/><ellipse cx="116" cy="62" rx="5" ry="3" fill="#E9A9A0" opacity="0.6"/><g fill="#fff" stroke="#6F6A61" stroke-width="2.5"><circle cx="80" cy="44" r="10"/><circle cx="120" cy="44" r="10"/></g><g fill="none" stroke="#2B2A27" stroke-width="2.5" stroke-linecap="round"><path d="M73 47 Q80 40 87 47"/><path d="M113 47 Q120 40 127 47"/></g><path d="M91 64 Q100 71 109 64" fill="none" stroke="#2B2A27" stroke-width="2.5" stroke-linecap="round"/></svg>
 <p>ここまで読んでいただき、ありがとうございました。</p>

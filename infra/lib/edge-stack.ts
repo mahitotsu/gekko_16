@@ -1,8 +1,10 @@
 // 入口: ブラウザ → CloudFront → 本人の MicroVM。EC2 を置かない。
 //   - viewer request の CloudFront Functions が、署名付きのクッキーで利用者を決め、KVS から行き先と入口のトークンを引く
-//   - /_gekko16/* は画面の Lambda（OAC 付きの関数 URL）: Cognito のログイン、起動待ち、秘密の格納
+//   - /_gekko16/* は画面の Lambda（OAC 付きの関数 URL）: Cognito のログイン、起動待ち、GitHub との連携
 //   - MicroVM が 5xx を返したら、カスタムエラー応答で /_gekko16/unavailable を返し、起動待ちの画面へ送る
 //   - 起動とトークンの更新は、SQS（FIFO、グループ = 利用者名）とワーカーの Lambda が行う。更新は Scheduler の 1 回だけの予約
+//   - GitHub との連携（実験 10）: AgentCore Identity のワークロード ID と、GitHub の資格情報プロバイダー。
+//     作業環境は、トークンの仲介（IAM 認証の関数 URL）からトークンを受け取る。-c githubClientId=<GitHub App の Client ID> のときだけ作る
 // 署名の鍵は、デプロイの後に edge/setup-key.mjs で作る（SSM の SecureString は CloudFormation で作れないため）。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -10,7 +12,8 @@ import {
   Aws, CfnOutput, CustomResource, Duration, RemovalPolicy, Stack, Tags, custom_resources as cr,
   aws_cloudfront as cloudfront, aws_cloudfront_origins as origins, aws_cognito as cognito, aws_iam as iam,
   aws_lambda as lambda, aws_lambda_event_sources as sources, aws_logs as logs, aws_s3 as s3, aws_s3_deployment as s3deploy,
-  aws_scheduler as scheduler, aws_sqs as sqs, aws_ssm as ssm,
+  aws_scheduler as scheduler, aws_secretsmanager as secretsmanager, aws_sqs as sqs, aws_ssm as ssm,
+  aws_bedrockagentcore as agentcore,
 } from 'aws-cdk-lib';
 import type { StackProps } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
@@ -26,12 +29,18 @@ export interface EdgeStackProps extends StackProps {
   // 試験のときだけ縮める（E-11）。既定は 3600 秒と 45 分
   readonly idleSeconds?: number;
   readonly refreshMinutes?: number;
+  // GitHub App の Client ID（秘密ではない）。ないときは、GitHub との連携の資源を作らない
+  readonly githubClientId?: string;
 }
 
 const ROOT = path.join(import.meta.dirname, '..', '..', 'edge');
 const SCHEDULE_GROUP = 'gekko16-edge';
 const CONFIG_PARAMETER = '/gekko16/edge/config';
 const SESSION_KEY_PARAMETER = '/gekko16/edge/session-key';
+const GITHUB_WORKLOAD = 'gekko16-workspace';
+const GITHUB_PROVIDER = 'gekko16-github';
+const GITHUB_SECRET = 'gekko16/github-app';
+const GITHUB_RETURN_PATH = '/_gekko16/github/callback';
 
 // ログインの画面（Cognito の classic hosted UI）の見た目。使えるクラスと属性は Cognito が決めている。CSS は 3 KB まで
 const LOGIN_CSS = [
@@ -105,7 +114,6 @@ export class EdgeStack extends Stack {
       actions: ['ssm:GetParameter'],
       resources: [param(CONFIG_PARAMETER), param(SESSION_KEY_PARAMETER), param('/gekko16/users/*/microvm')],
     }));
-    // 秘密は、画面の Lambda の権限では書かない。ログインした本人の ID トークンを、ID プールで本人の資格情報に換えて書く
     queue.grantSendMessages(web);
     const webUrl = web.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
@@ -288,7 +296,8 @@ export class EdgeStack extends Stack {
       preventUserExistenceErrors: true,
     });
     // ---- ID プール: ID トークンを、本人の利用者名をタグに持つ一時的な資格情報に換える。
-    //      このロールは、本人のパスにだけ、秘密の鍵で書ける（タグ username を IAM と KMS の条件で照らす）
+    //      このロールは、本人のパスにだけ、秘密の鍵で書ける（タグ username を IAM と KMS の条件で照らす）。
+    //      実験 10 で PAT の登録をやめたので、画面からは使っていない。確かめ終わったら消す
     const providerName = `cognito-idp.${Aws.REGION}.amazonaws.com/${pool.userPoolId}`;
     const identityPool = new cognito.CfnIdentityPool(this, 'Identities', {
       identityPoolName: 'gekko16_identities',
@@ -313,7 +322,7 @@ export class EdgeStack extends Stack {
     });
     const own = (name: string) => param(`/gekko16/users/\${aws:PrincipalTag/username}/${name}`);
     secretsWriter.addToPolicy(new iam.PolicyStatement({
-      actions: ['ssm:PutParameter'], resources: [own('claude-oauth-token'), own('github-pat')],
+      actions: ['ssm:PutParameter'], resources: [own('github-pat')],
     }));
     secretsWriter.addToPolicy(new iam.PolicyStatement({
       actions: ['kms:Encrypt'],
@@ -350,6 +359,92 @@ export class EdgeStack extends Stack {
     });
     branding.node.addDependency(domain);
 
+    // ---- GitHub との連携（実験 10）
+    let github: { workloadName: string; providerName: string } | undefined;
+    if (props.githubClientId) {
+      github = { workloadName: GITHUB_WORKLOAD, providerName: GITHUB_PROVIDER };
+      // GitHub App のクライアントシークレット。デプロイの後に、管理者が {"clientSecret":"..."} を自分で入れる（ここでは仮の値）
+      const appSecret = new secretsmanager.Secret(this, 'GithubAppSecret', {
+        secretName: GITHUB_SECRET,
+        description: 'gekko16: GitHub App client secret. Put {"clientSecret":"<value>"} yourself after the deploy',
+        generateSecretString: { secretStringTemplate: '{}', generateStringKey: 'clientSecret', excludePunctuation: true },
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+      const secretPolicy = appSecret.addToResourcePolicy(new iam.PolicyStatement({
+        principals: [new iam.ServicePrincipal('bedrock-agentcore.amazonaws.com')],
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'aws:SourceAccount': Aws.ACCOUNT_ID } },
+      }));
+      const workload = new agentcore.CfnWorkloadIdentity(this, 'GithubWorkload', {
+        name: GITHUB_WORKLOAD,
+        allowedResourceOauth2ReturnUrls: [`https://${dist.distributionDomainName}${GITHUB_RETURN_PATH}`],
+      });
+      const provider = new agentcore.CfnOAuth2CredentialProvider(this, 'GithubProvider', {
+        name: GITHUB_PROVIDER,
+        credentialProviderVendor: 'GithubOauth2',
+        oauth2ProviderConfigInput: {
+          githubOauth2ProviderConfig: {
+            clientId: props.githubClientId,
+            clientSecretSource: 'EXTERNAL',
+            clientSecretConfig: { secretId: appSecret.secretArn, jsonKey: 'clientSecret' },
+          },
+        },
+      });
+      if (secretPolicy.policyDependable) provider.node.addDependency(secretPolicy.policyDependable);
+
+      // AgentCore Identity を呼べるのは、画面の Lambda と仲介の Lambda だけ（利用者を決めるのは、この 2 つ）
+      const ac = (resource: string) => `arn:${Aws.PARTITION}:bedrock-agentcore:${Aws.REGION}:${Aws.ACCOUNT_ID}:${resource}`;
+      const identityStatements = [
+        new iam.PolicyStatement({
+          actions: ['bedrock-agentcore:GetWorkloadAccessTokenForUserId', 'bedrock-agentcore:GetResourceOauth2Token',
+            'bedrock-agentcore:CompleteResourceTokenAuth'],
+          resources: [
+            ac('workload-identity-directory/default'),
+            ac(`workload-identity-directory/default/workload-identity/${GITHUB_WORKLOAD}`),
+            ac('token-vault/default'),
+            ac(`token-vault/default/oauth2credentialprovider/${GITHUB_PROVIDER}`),
+            provider.attrCredentialProviderArn,
+          ],
+        }),
+        // GetResourceOauth2Token は、呼び出し元の権限でプロバイダーのシークレットを読む
+        new iam.PolicyStatement({ actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'], resources: [appSecret.secretArn] }),
+      ];
+      for (const st of identityStatements) web.addToRolePolicy(st);
+
+      // ---- トークンの仲介。作業環境の実行ロールの SigV4 だけを受ける（IAM 認証の関数 URL）
+      const brokerLogs = new logs.LogGroup(this, 'BrokerLogs', {
+        logGroupName: '/gekko16/edge/broker', retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+      });
+      const broker = new lambda.Function(this, 'Broker', {
+        ...common, functionName: 'gekko16-github-broker', handler: 'broker.handler', timeout: Duration.seconds(10),
+        logGroup: brokerLogs, environment: { ...common.environment, ACCOUNT_ID: Aws.ACCOUNT_ID },
+      });
+      broker.addToRolePolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER)] }));
+      for (const st of identityStatements) broker.addToRolePolicy(st);
+      const brokerUrl = broker.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
+      // 実行ロールは、仲介を呼べるだけ。AgentCore Identity の権限は持たない。
+      // 関数 URL の呼び出しには、InvokeFunctionUrl と InvokeFunction の両方が要る
+      props.users.forEach((user, i) => {
+        const role = iam.Role.fromRoleArn(this, `ExecRole-${user}`, props.executionRoleArns[i], { mutable: true });
+        role.addToPrincipalPolicy(new iam.PolicyStatement({
+          actions: ['lambda:InvokeFunctionUrl', 'lambda:InvokeFunction'],
+          resources: [broker.functionArn],
+        }));
+        new ssm.StringParameter(this, `GithubBroker-${user}`, {
+          parameterName: `/gekko16/users/${user}/github-broker`,
+          description: 'gekko16: the URL where the workspace gets its GitHub token',
+          stringValue: brokerUrl.url,
+        });
+      });
+      new CfnOutput(this, 'GithubCallbackUrl', {
+        value: provider.attrCallbackUrl,
+        description: 'Register this as the Callback URL of the GitHub App',
+      });
+      new CfnOutput(this, 'GithubAppSecretName', { value: GITHUB_SECRET });
+      new CfnOutput(this, 'GithubWorkloadArn', { value: workload.attrWorkloadIdentityArn });
+    }
+
     for (const user of [...props.users, ...(props.viewers ?? [])]) {
       new cognito.CfnUserPoolUser(this, `User-${user}`, {
         userPoolId: pool.userPoolId, username: user, messageAction: 'SUPPRESS',
@@ -376,6 +471,7 @@ export class EdgeStack extends Stack {
         identityPoolId: identityPool.ref,
         identityProvider: providerName,
         secretsKeyArn: props.secretsKeyArn,
+        ...(github ? { github } : {}),
       }),
     });
 

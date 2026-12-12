@@ -95,10 +95,11 @@ ${fig('architecture.svg', '構成の全体図。入口、MicroVM の中の構成
 <tr><td>起動と更新</td><td>SQS FIFO、Lambda、EventBridge Scheduler</td></tr>
 <tr><td>作業環境</td><td>Lambda MicroVMs、VS Code（<code>code serve-web</code>）</td></tr>
 <tr><td>AI の隔離</td><td>Strands Box（プレビュー版）</td></tr>
+<tr><td>推論</td><td>Amazon Bedrock（Claude Haiku 4.5。日本国内で推論）</td></tr>
 <tr><td>出口</td><td>VPC_EGRESS コネクタ（公開 IP 1 つ）、Route 53 Resolver DNS Firewall</td></tr>
 <tr><td>作業ディレクトリ</td><td>Amazon EFS（利用者ごとのアクセスポイント）</td></tr>
 <tr><td>鍵の保管</td><td>Parameter Store、AWS KMS（専用の鍵 1 つ）</td></tr>
-<tr><td>記録</td><td>CloudWatch Logs、CloudTrail、Bedrock の呼び出しログ</td></tr>
+<tr><td>記録</td><td>CloudWatch Logs、CloudTrail</td></tr>
 </tbody></table>`);
 
 const TECH_ENTRY = tech('入口: 本人の作業環境にだけ届く', 'CloudFront と短命のトークン', `
@@ -128,7 +129,7 @@ ${fig('seq-egress.svg', 'AI の通信を判定する流れ。許可した要求�
 <p>MicroVM の通信は VPC を通し、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにします。セキュリティグループで、出口のポートも 443（HTTPS）と 2049（EFS）に絞ります。人がターミナルで動かすコマンドや VS Code の拡張の通信も、名前解決を経るものはここで止まります。</p>`);
 
 const TECH_SECRET = tech('鍵は、AI にも管理者にも見えない', 'Cognito の ID プールと KMS', `
-<p>Claude のトークンと GitHub の PAT は、開発者が設定の画面で登録し、本人専用の Parameter Store に暗号化して置きます。</p>
+<p>Claude の推論は Amazon Bedrock で行い、作業環境の実行ロールで署名します。このため、Claude の鍵はありません。開発者が登録する鍵は GitHub の PAT だけで、本人専用の Parameter Store に暗号化して置きます。</p>
 ${fig('seq-secret.svg', '秘密の格納と復号の流れ。画面の Lambda は本人の ID トークンを ID プールで資格情報に換えて書き、作業環境は本人の実行ロールで復号して読む', '鍵の格納と復号の流れ')}
 <ul>
 <li><b>書けるのは本人のパスだけ:</b> ID プールが利用者名を資格情報のタグに写し、IAM が書き込みを <code>/gekko16/users/\${aws:PrincipalTag/username}/</code> の下に限ります。画面の Lambda 自身には書く権限がありません。</li>
@@ -150,7 +151,7 @@ const TECH_LOGS = tech('誰が何をしたかを辿る', '4 つの記録', `
 <table><thead><tr><th>記録</th><th>分かること</th><th>利用者の辿り方</th></tr></thead><tbody>
 <tr><td>Strands Box の判定記録</td><td>AI の通信と操作の許可・拒否、当たったルール</td><td>利用者ごとのログストリーム</td></tr>
 <tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動、鍵の登録と復号</td><td>SourceIdentity、ロール名、タグ</td></tr>
-<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（Bedrock を選んだ場合）</td><td>利用者ごとの実行ロール</td></tr>
+<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（設定はこれから）</td><td>利用者ごとの実行ロール</td></tr>
 <tr><td>DNS Firewall のログ</td><td>名前解決と、止めたドメイン</td><td>辿れない（出口を共有するため）</td></tr>
 </tbody></table>
 <p class="src">Box の文書は、MicroVM の中に残る記録を改ざん防止の監査ログではないとしています。このため、判定記録は CloudWatch Logs へすぐ送ります。作業環境の起動は、CloudTrail のデータイベントを有効にしたときだけ残ります。</p>`);
@@ -209,7 +210,7 @@ ${GUARD}
 <li>ブラウザだけで、2 人が別々の作業環境を使え、互いの資源にアクセスできない。</li>
 <li>チャット欄とターミナルの Claude Code が、ログインの画面なしで応答する。</li>
 <li>AI の許可していない通信、コマンド、プロジェクトの外への書き込みが止まり、記録に残る。</li>
-<li>Claude と GitHub の鍵は、AI から見えない。保管した鍵は、管理者も復号できない。</li>
+<li>GitHub の鍵は、AI から見えない。保管した鍵は、管理者も復号できない。</li>
 <li>止めた操作と作業環境の起動は、誰の操作かが分かる形で記録に残る。</li>
 <li>作業ディレクトリは、作業環境を作り直しても残る。</li>
 </ul>
@@ -223,7 +224,7 @@ ${GUARD}
 <div><b>育てること</b><span>許可リストを、プロジェクトに合わせて整えます。最初は止めずに記録だけをとり、誤って止める宛先を減らしてから、止める設定に切り替えます。</span></div>
 <div><b>測ること</b><span>使った量に応じた費用です。置いておくだけなら、月に数ドル（出口の IP アドレスと KMS の鍵）で済みます。</span></div>
 </div>
-<p>用意するのは、参加する開発者と、使うリポジトリです。Claude の契約は、個人の Pro や Max のプランでも始められます。</p></section>
+<p>用意するのは、参加する開発者と、使うリポジトリです。Claude は会社の AWS アカウントの Bedrock で動くので、別の契約は要りません。</p></section>
 
 <section class="closing">${gecko('relieved', 72)}
 <p>ここまで読んでいただき、ありがとうございました。</p>

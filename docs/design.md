@@ -51,8 +51,8 @@
 | コンテナ | 人が作業環境の中で、アプリと依存のサービスを動かして確かめる | Docker Engine、Docker Compose、Amazon ECR（プルスルーキャッシュ） |
 | 作業領域 | 8 時間を超えて残る作業ディレクトリ | Amazon EFS（利用者ごとのアクセスポイント） |
 | Git | ソースコードの置き場所 | GitHub |
-| 推論 | Claude Code が対応する契約から選ぶ | Bedrock、claude.ai、Anthropic API |
-| 秘密の保管 | claude.ai のトークンと PAT を、本人の実行ロールだけが復号できる形で置く | Parameter Store、AWS KMS（専用の鍵 1 つ） |
+| 推論 | Claude Code のモデルを、会社の AWS アカウントで呼ぶ | Amazon Bedrock（Claude Haiku 4.5） |
+| 秘密の保管 | GitHub の PAT を、本人の実行ロールだけが復号できる形で置く | Parameter Store、AWS KMS（専用の鍵 1 つ） |
 | 記録 | 判定、AWS の操作、モデル呼び出し | CloudWatch Logs、CloudTrail、Bedrock の呼び出しログ |
 
 ## 5. インターフェースとデータ
@@ -120,10 +120,10 @@ Box は、自分以外のユーザーが持つプロファイルを読まない�
 拡張は、認証情報がないと判断すると、サインインの画面とリンクを出す。これを避けるため、次の 3 つを組み合わせる。
 
 - **画面を出さない:** イメージの VS Code の Machine の設定に、`claudeCode.disableLoginPrompt: true` を入れる（[VS Code の設定](https://code.claude.com/docs/en/vs-code-settings)）。serve-web の環境には、`CLAUDE_CODE_SKIP_AUTH_LOGIN=1` も入れる。拡張のコードが読む環境変数で、公式の文書にはない。
-- **認証は環境変数で渡す:** ラッパーが、選んだ契約の認証情報を `box run` の環境に渡す。Box の中のエージェントには偽の値が見え、本物はゲートウェイが付ける（[5-5](#5-5-推論の契約はclaude-code-が対応するものから選べる)）。
+- **認証は Box の外で付ける:** 推論は Bedrock で、Box の外のゲートウェイが実行ロールで署名する。Box の中のエージェントは資格情報を持たない（[5-5](#5-5-推論は-bedrock-に固定しclaude-haiku-45-だけを使う)）。
 - **ログインを完了させない:** ログインの画面のドメインは、Box の許可リストにも DNS Firewall にも入れない。設定を外してリンクを押しても、本物の資格情報は MicroVM に入らない。
 
-claude.ai のプランのトークンで、拡張はログインの画面を出さずに応答した（[実験の記録](findings.md)）。2 つの設定のどちらが効いたかは、切り分けていない。
+claude.ai のプランのトークンで動かしていたときに、拡張はログインの画面を出さずに応答した（[実験の記録](findings.md)）。2 つの設定のどちらが効いたかは、切り分けていない。
 
 アプリの動作の確認は、人が確かめるときは作業環境の中で行い、AI に任せるときは作業環境の外の検証の環境を使う。Box の中の AI は、サーバーを立てられず、人が端末で立てたサーバーにも、127.0.0.1 への接続が届かない。`docker` コマンドも、Box のポリシーで起動できない（[実験の記録](findings.md)）。
 
@@ -150,23 +150,27 @@ IMDS を禁じるのは、MicroVM の実行ロールの一時的な資格情報�
 
 Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定ではインターネットへ自由に出られる。VPC_EGRESS コネクタで自分の VPC に通す。NAT ゲートウェイは置かず、コネクタに AWS 管理の公開 IPv4 アドレスを付けて外に出す（`ElasticIpConfiguration: ServiceManaged`。AWS の Lambda MicroVMs ガイドによる）。そのうえで、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにする（[DNS Firewall](https://docs.aws.amazon.com/vpc/latest/userguide/resolver-dns-firewall.html)）。DNS Firewall は、MicroVM の名前解決に効いた（[実験の記録](findings.md)）。コネクタのセキュリティグループでは、受信のルールを置かず、出口のポートを 443 と、EFS への 2049 に絞る。Box の判定を通らない経路（VS Code の拡張、人が打つコマンド）でも、名前解決を経る通信はこれで止まる。
 
-### 5-5. 推論の契約は、Claude Code が対応するものから選べる
-推論の契約は、プロジェクトや開発者が、Claude Code が対応するものから選べるようにする。基準は、VS Code の Claude Code 拡張でも選べる契約である（[認証](https://code.claude.com/docs/en/authentication)、[VS Code](https://code.claude.com/docs/en/vs-code)）。どれを選んでも、エージェントは同じ Box の中で動き、同じポリシーで判定される。
+### 5-5. 推論は Bedrock に固定し、Claude Haiku 4.5 だけを使う
+推論は Amazon Bedrock に固定する。Claude Code は Bedrock のモデルを呼び（`CLAUDE_CODE_USE_BEDROCK=1`）、Box の外のゲートウェイが、MicroVM の実行ロールで各要求に署名する。Box には、この形の pack（`@box/bedrock`、`sign-in = "aws"`）がある。Box の中のエージェントは資格情報を持たないので、利用者が Claude の鍵を発行して登録する手順もない。理由は次の 3 つである。
 
-| 契約 | 認証の仕方 | Box の許可リストに加える宛先 |
-|---|---|---|
-| claude.ai のプラン（Pro、Max、Team、Enterprise） | `claude setup-token` で発行する 1 年有効のトークン（`CLAUDE_CODE_OAUTH_TOKEN`） | `api.anthropic.com`、`platform.claude.com` |
-| Anthropic API（Claude Console） | API キー（`ANTHROPIC_API_KEY`） | `api.anthropic.com` |
-| Amazon Bedrock | MicroVM の実行ロール（`CLAUDE_CODE_USE_BEDROCK=1`） | `bedrock-runtime.<リージョン>.amazonaws.com` |
+- **鍵がない:** Claude の鍵を、利用者が発行し、預け、更新する必要がない。漏れる鍵もない。
+- **記録と統制が AWS の中で閉じる:** モデルの呼び出しを、IAM で利用者ごとに許し、Bedrock の呼び出しログに実行ロールで残せる（[5-6](#5-6-記録は-4-つのログを利用者に結び付けて集める)）。
+- **契約がまとまる:** 費用は会社の AWS アカウントに付く。開発者ごとに Claude の契約を用意しなくてよい。
 
-宛先は、Claude Code の通信の要件の文書による（[ネットワーク](https://code.claude.com/docs/en/network-config)）。ログインの画面（`claude.ai` など）は、開発者の PC のブラウザで開くため、MicroVM の許可リストには加えない。Claude Code が送る利用統計は、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` で止め、宛先を増やさない。この設定がない実験では、本体が外部のテレメトリの宛先へ送ろうとし、Box が拒否した（[実験の記録](findings.md)）。
+モデルは、費用を抑えるため Claude Haiku 4.5 だけにする。日本国内（東京と大阪）だけで推論する推論プロファイル `jp.anthropic.claude-haiku-4-5-20251001-v1:0` を使う。守りは次の 2 段である。
 
-認証情報の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが外へ出る要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。MicroVM の中でも、claude.ai のトークンと GitHub の PAT をこの形で渡し、Box の中の値が本物と違うことを確かめた（[実験の記録](findings.md)）。Box には、claude.ai のプランで推論する pack（`@box/claude-subscription`）がある。
+- **既定のモデル:** ラッパーが、`ANTHROPIC_MODEL` と、`/model` で選べる 3 つの既定（`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、`ANTHROPIC_DEFAULT_OPUS_MODEL`）を、すべてこのプロファイルにする。どれを選んでも Haiku で応答する。
+- **IAM:** 実行ロールは、このプロファイルと、その裏の基盤モデル（条件 `bedrock:InferenceProfileArn` でこのプロファイル経由に限る）だけを呼べる。利用者が環境変数を変えて Sonnet や Opus を指定しても、Bedrock が拒否する。
 
-このため、Box の中で `/login` をしない。`/login` は Box の中に本物の資格情報を書き、エージェントが読めてしまうからである。トークンや API キーは、開発者が自分の PC で発行し、自分専用の Parameter Store の暗号化パラメータに置く。手順は次のとおり。
+Bedrock の宛先（`bedrock-runtime.ap-northeast-1.amazonaws.com`）は、DNS Firewall で許可済みの `*.amazonaws.com` に含まれる。Claude Code が送る利用統計は、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` で止め、宛先を増やさない。この設定がない実験では、本体が外部のテレメトリの宛先へ送ろうとし、Box が拒否した（[実験の記録](findings.md)）。
 
-1. **発行する:** claude.ai のプランは、PC のターミナルで `claude setup-token` を実行する。Anthropic API は、Claude Console の画面で API キーを作る。
-2. **格納する:** 入口の設定の画面に貼り付ける。画面の Lambda は、本人の ID トークンを、Cognito の ID プールで一時的な資格情報に換える。その資格情報で、本人のパス（例: `/gekko16/users/<利用者>/claude-oauth-token`）に SecureString として書く。画面の Lambda 自身には、書く権限がない。値はログにも画面にも出さない。
+Anthropic のモデルを Bedrock で初めて使うときは、アカウントで利用の申請と、Marketplace の利用契約が要る。どちらも、アカウントで 1 回だけ行う。Claude の 5 系（Haiku 5.5 など）は、2026 年 12 月の時点で、このアカウントでは利用契約を結べず（`agreementAvailability` が `NOT_AVAILABLE`）、呼び出しも拒否された。東京のほか、米国、欧州、シドニー、大阪でも同じだった。このため、これまで利用実績のある Haiku 4.5 を使う。5 系を使うには、AWS への問い合わせが要る。
+
+#### 利用者が預ける鍵は、GitHub の PAT だけにする
+GitHub の PAT の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが github.com への要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。MicroVM の中で、Box の中の値が本物と違うことを確かめた（[実験の記録](findings.md)）。PAT は、開発者が GitHub で発行し、自分専用の Parameter Store の暗号化パラメータに置く。手順は次のとおり。
+
+1. **発行する:** GitHub の設定の画面で、PAT（fine-grained）を作る。
+2. **格納する:** 入口の設定の画面に貼り付ける。画面の Lambda は、本人の ID トークンを、Cognito の ID プールで一時的な資格情報に換える。その資格情報で、本人のパス（`/gekko16/users/<利用者>/github-pat`）に SecureString として書く。画面の Lambda 自身には、書く権限がない。値はログにも画面にも出さない。
 3. **読む:** ラッパーが Box を起動するたびに、利用者ごとの実行ロールでこれを読み、`box run` の環境にだけ渡す。ディスクには書かない。イメージのビルドのときには読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
 
 格納と復号の流れは、次の図のとおりである。
@@ -181,11 +185,7 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 
 格納の記録は CloudTrail に残る。値は `HIDDEN_DUE_TO_SECURITY_REASONS` に伏せられる。書いた主体は ID プールのロールで、資格情報を得たときの記録（`AssumeRoleWithWebIdentity`）に、利用者名のタグが残る。復号の記録には、本人の実行ロールとパラメータの ARN が残る（[実験の記録](findings.md)）。
 
-読む側の実行ロールも、本人のパスに限る。他人のパラメータは、読めない（実験 6 の E-6）。トークンを更新するときは、同じ画面で上書きする。
-
-使える契約は、Claude Code の管理設定 `allowedProviders` で、プロジェクトが認める推論先だけに絞れる（v2.1.285 以降）。管理設定は、MicroVM のイメージに焼き込む。claude.ai のプランは、個人向けの Pro と Max も、組織向けの Team と Enterprise も使えるようにする。PoC での検証を、手元にある個人のプランで始められるようにするためである。本番で組織の契約に限りたい場合は、管理設定の `forceLoginOrgUUID` で、指定した組織のプランに限れる（[認証](https://code.claude.com/docs/en/authentication)）。Claude Code の文書は、チームには Team か Enterprise を勧めている。
-
-トークンは、本人のものを本人の MicroVM でだけ使う。他人のプランのトークンを預かることは、Anthropic の規約が認めていない（gekko_15 の判断 1 による）。
+読む側の実行ロールも、本人のパスに限る。他人のパラメータは、読めない（実験 6 の E-6）。PAT を更新するときは、同じ画面で上書きする。
 
 ### 5-6. 記録は 4 つのログを、利用者に結び付けて集める
 「誰が何をしたか」を辿るため、実行ロールを利用者ごとに分け、MicroVM のログストリーム名に利用者名を入れる。少人数のチームなら、ロールの数は管理できる（推定）。各ログと利用者の結び付けは、次のとおり。
@@ -194,14 +194,14 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 |---|---|---|
 | CloudTrail | AWS API の呼び出し。MicroVM の起動とトークンの発行は、データイベントで残す | ワーカーが引き受けたロールの SourceIdentity（利用者名） |
 | Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール。Claude Code の操作（ツールの名前と成否。プロンプトの本文は伏せ字） | 利用者名を入れたログストリーム |
-| Bedrock の呼び出しログ（Bedrock を選んだ場合） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
+| Bedrock の呼び出しログ（設定は未実施） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
 | DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 結び付かない。送信元はコネクタの ENI の IP で、コネクタを共有する MicroVM で同じになる（[実験の記録](findings.md)） |
 
 このほかに、入口の CloudFront のアクセスログを S3 に残す。要求ごとに、時刻、パス、結果（中継したか、ログインや起動待ちの画面へ送ったか）が分かる。クッキーは残さないので、利用者名は入らない。クッキーを残すと、ログを読める人が 8 時間なりすませるからである。利用者は、CloudTrail と Box の判定記録で辿る。
 
 MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、一時停止、再開、終了は、CloudTrail のデータイベントである。既定の管理イベントには残らず、trail で資源の型 `AWS::Lambda::MicrovmImage` のデータイベントを有効にしたときだけ残る（[Lambda MicroVMs の監視](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html)）。有効にすると、ワーカーが引き受けたロールの SourceIdentity（利用者名）つきで残った（実験 6）。届くまでには、約 5 分かかった（実験 5）。入口のトークンの値と、起動の引数の利用者名は伏せられる。どの利用者の環境かは、記録の実行ロールの ARN（`gekko16-exec-<利用者>`）で分かる（[実験の記録](findings.md)）。ワーカーは、利用者ごとの設定にある実行ロールだけを渡す。実行ロールの権限は本人の資源に限られ、ほかの利用者の秘密、記録、作業領域には届かないことを確かめた（[実験の記録](findings.md)）。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。署名には MicroVM の実行ロールを使い、本人のログストリームにだけ書ける権限を与える。MicroVM の中で、この形で送れることを確かめた（[実験の記録](findings.md)）。
 
-記録の厚さは、推論の契約によって違う。Bedrock を選ぶと、AWS の中に呼び出しログが残り、IAM で統制できる。ほかの契約では、モデル呼び出しの記録は各社の管理画面にあり、AWS の中には残らない。どの契約でも、Box の判定記録には、推論先への要求と、その許可・拒否が残る。記録を AWS の中で完結させたいプロジェクトは、Bedrock を選ぶ。
+推論は Bedrock なので、モデル呼び出しの記録は AWS の中で完結する。Box の判定記録には、Bedrock への要求と、その許可・拒否が残る。Bedrock の呼び出しログはアカウント単位の設定で、CloudFormation の資源がない。設定の方法は未決である（[10 節](#10-未決事項)）。
 
 MicroVM の中に残る Box の記録は、改ざん防止の監査ログではないと、Box の文書自身が書いている（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)）。このため、外へすぐ送る。
 
@@ -250,7 +250,7 @@ EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る
 | コンテナのイメージ | ECR のプルスルーキャッシュ | DNS Firewall で Docker Hub を許す | 出口の許可リストが広がる。Docker Hub の取得の回数の制限を受ける | Docker Hub にだけあるイメージは取れない。イメージの名前を ECR の名前に書き換える |
 | 動作の確認 | 人は作業環境の中、AI は外の検証の環境 | 入口で、開発用のポートにも中継する | 外から届く対象が、VM の中で立てたサーバーすべてに広がる。パスの先頭に入口の経路が付くので、絶対パスで資源を読むアプリは壊れる | 検証の環境を、別に作って守る必要がある |
 | 動作の確認 | 人は作業環境の中、AI は外の検証の環境 | 作業環境の中で、AI が確かめる | Box の中ではポートを開けず、127.0.0.1 にも届かない | 同上 |
-| 推論 | 契約を選べる | Bedrock だけ | 個人のプランで検証を始められない | 契約によって記録の厚さが違う |
+| 推論 | Bedrock だけ（Haiku 4.5） | Claude Code が対応する契約から選べる（claude.ai のプラン、Anthropic API） | 利用者が鍵を発行して預ける。モデル呼び出しの記録が AWS の外に出る | Haiku で足りない難しい作業は、時間がかかるか失敗しうる |
 
 IPv6 だけの案は、2026 年 12 月に DNS を引いて確かめた。github.com と ssh.github.com、Bedrock の推論のエンドポイントは、IPv6 のアドレスを持っていなかった。Git を CodeCommit に、モデルを Anthropic API に替えれば IPv6 だけで済むが、GitHub と Bedrock の統制を手放すことになる。
 
@@ -269,7 +269,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | MicroVM のイメージ | 版ごとの保管料 | 使わない版は消す |
 | 出口の公開 IP | IP 1 つにつき時間課金（月に数ドル） | 置いただけでかかる唯一の費用。PoC は 1 つの AZ で 1 つ |
 | DNS Firewall | 登録したドメイン数と問い合わせ数に比例 | 置いただけの費用はほぼない（[Route 53 の料金](https://aws.amazon.com/route53/pricing/)） |
-| 推論 | 選んだ契約による | Bedrock は呼び出しログで、ほかは各社の管理画面で測る |
+| 推論 | Bedrock の入出力のトークン数に比例 | Haiku 4.5 だけを許す。呼び出しログで測る |
 | 作業領域（EFS） | 保存した容量に比例 | マウントターゲットに固定費はない。PoC は 1 つの AZ に置く（[EFS の料金](https://aws.amazon.com/efs/pricing/)） |
 | 入口（CloudFront、関数、KVS、Lambda、SQS、Cognito） | 少人数ならほぼ 0 | 関数と KVS の読み出しは月 200 万回まで無料。KVS の書き込みは 1,000 回あたり 1 ドルで、動いている MicroVM ごとに 45 分に 1 回（[CloudFront の料金](https://aws.amazon.com/cloudfront/pricing/)） |
 | 認証情報の保管 | 鍵 1 つで月 1 ドル | Parameter Store の標準のパラメータは追加料金なし（[Systems Manager の料金](https://aws.amazon.com/systems-manager/pricing/)）。KMS の鍵は月 1 ドルで、暗号化と復号は 1 万回あたり 0.03 ドル（[KMS の料金](https://aws.amazon.com/kms/pricing/)） |
@@ -327,6 +327,8 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
   - 管理者によるクッキーの偽造への対策（CloudFront で、Cognito の ID トークンの署名を直接確かめるなど）
   - EFS の watchdog なしで、8 時間に近い利用でマウントが続くか
   - 判定記録とデータイベントの保存期間と、読める人の範囲
+  - Bedrock の呼び出しログの設定（アカウント単位で、CloudFormation の資源がない。カスタムリソースか手順書か）と、本文を残すか
+  - Haiku 4.5 で足りない作業が多いときに、Sonnet を許すか
   - 動作を確かめる検証の環境の仕組み（CodeBuild、ECS のタスク、GitHub Actions など）。誰が起動できるか、出口の制限、記録、AI からの呼び方、確認用の画面の守り方を決める
   - VS Code の画面が出てから使えるまでの 30 秒ほどを縮める方法（使わない Agent Host を止める、ビルドの時点で拡張の実行環境まで起動しておく、など）
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。

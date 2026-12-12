@@ -57,14 +57,17 @@ RUN useradd -m -u 1000 dev \
     && chown -R dev:dev /workspace /home/dev/.docker
 
 COPY box/ /opt/gekko16/box/
-COPY bin/box-claude /opt/gekko16/bin/box-claude
+COPY bin/box-claude bin/gekko16-github-token bin/git-credential-gekko16 /opt/gekko16/bin/
 COPY launcher.py /opt/gekko16/launcher.py
 COPY build/prefetch-vscode.sh /opt/gekko16/build/prefetch-vscode.sh
 COPY vscode/machine-settings.json /opt/gekko16/vscode/machine-settings.json
 COPY vscode/theme /opt/gekko16/vscode/theme
 COPY build/pack-vsix.py /opt/gekko16/build/pack-vsix.py
-RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/build/prefetch-vscode.sh \
-    && chmod -R go-w /opt/gekko16
+# ターミナルの git が github.com の認証を求めたら、仲介からトークンを受け取る（実験 10）。ほかのホストには使わない
+RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/bin/gekko16-github-token /opt/gekko16/bin/git-credential-gekko16 \
+        /opt/gekko16/build/prefetch-vscode.sh \
+    && chmod -R go-w /opt/gekko16 \
+    && git config --system credential.https://github.com.helper /opt/gekko16/bin/git-credential-gekko16
 
 # VS Code のサーバーを取得し、拡張を入れる。実行中は Microsoft のドメインに届かないので、ここで済ませる
 RUN /opt/gekko16/build/prefetch-vscode.sh

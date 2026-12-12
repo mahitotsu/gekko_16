@@ -5,8 +5,9 @@
 //   /_gekko16/callback  … ID トークンを確かめ、セッションのクッキーを付ける
 //   /_gekko16/start     … 起動待ちの画面。SQS に「起動」を入れるだけで、自分では起動しない
 //   /_gekko16/status    … 起動待ちの画面が見る状態（読むだけ）
-//   /_gekko16/settings  … claude.ai のトークンと GitHub の PAT を、本人の SSM のパスに格納する。
-//                          書くのは、本人の ID トークンを ID プールで換えた資格情報（画面の Lambda の権限では書けない）
+//   /_gekko16/settings  … GitHub との連携の状態と、「GitHub と連携する」ボタン
+//   /_gekko16/github/connect  … GitHub の認可（3LO）を始める。AgentCore Identity が返す認可 URL へ送る
+//   /_gekko16/github/callback … GitHub から戻る。セッションの利用者で CompleteResourceTokenAuth を呼び、トークンをボールトに入れる
 //   /_gekko16/logout, /_gekko16/bye … ログアウト
 //   /_gekko16/unavailable … MicroVM が 5xx を返したときに、CloudFront のカスタムエラー応答が返すページ。
 //                          利用者に依らない静的なページで、ブラウザに /_gekko16/start を開き直させる
@@ -14,29 +15,20 @@
 import crypto from 'node:crypto';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
-import { SSMClient, PutParameterCommand } from '@aws-sdk/client-ssm';
-import { CognitoIdentityClient, GetIdCommand, GetCredentialsForIdentityCommand } from '@aws-sdk/client-cognito-identity';
 import {
   SESSION_COOKIE, SESSION_SECONDS, config, readState, signSession, verifySession, signLogin, verifyLogin, log,
 } from './lib.mjs';
 import { CSP, escapeHtml, gecko, layout, notice } from './ui.mjs';
 import { landing } from './home.mjs';
+import { RETURN_PATH, completeLink, githubConfig, startLink, tokenOf } from './github.mjs';
 
 const LOGIN_COOKIE = 'gekko16a';
-// ID トークン。設定の画面で、本人の資格情報に換えるために使う。/_gekko16/ の下にだけ送られ、MicroVM には届かない
+// 以前の版が付けていた ID トークンのクッキー。ログアウトで消すためだけに名前を残す
 const ID_COOKIE = 'gekko16i';
-const ID_SECONDS = 3600;
 // ログインの後の戻り先。state の末尾に印を付けて運ぶ（印のないときはトップページ）
 const BACK = { settings: { mark: '~s', to: '/_gekko16/settings' }, code: { mark: '~c', to: '/code/' }, about: { mark: '~a', to: '/about/' } };
 const sqs = new SQSClient({});
-const identity = new CognitoIdentityClient({});
 let verifier;
-
-// 格納できる秘密の種類。値の頭で取り違えを防ぐ
-const CREDENTIALS = {
-  'claude-oauth': { parameter: 'claude-oauth-token', prefix: 'sk-ant-oat01-' },
-  'github-pat': { parameter: 'github-pat', prefix: 'github_pat_' },
-};
 
 function cookieOf(event, name) {
   for (const c of event.cookies ?? []) {
@@ -124,7 +116,7 @@ async function callback(event) {
   const to = Object.values(BACK).find((b) => q.state.endsWith(b.mark))?.to ?? '/';
   return redirect(to, [
     setCookie(SESSION_COOKIE, await signSession(user), SESSION_SECONDS),
-    setCookie(ID_COOKIE, tokens.id_token, ID_SECONDS, '/_gekko16/'),
+    setCookie(ID_COOKIE, '', 0, '/_gekko16/'),
     setCookie(LOGIN_COOKIE, '', 0, '/_gekko16/'),
   ]);
 }
@@ -150,7 +142,7 @@ $('greet').textContent = (h >= 5 && h < 11 ? 'おはようございます' : nig
 if (night) $('sub').firstChild.textContent = '遅くまでおつかれさまです。作業環境を用意しています。';
 const tips = [
   'AI が許可リストにない宛先へ送ろうとすると、gekko_16 が止めて記録に残します。',
-  'Claude と GitHub の鍵は、AI からは見えません。AI に見えるのは偽の値です。',
+  'GitHub のトークンは、AI からは見えません。AI に見えるのは偽の値です。',
   '作業ディレクトリは、作業環境を作り直してもそのまま残ります。',
   'AI は、プロジェクトの外には書き込めません。',
   'この作業環境は、' + user + ' さん専用です。ほかの人からは見えません。',
@@ -218,7 +210,7 @@ async function start(user) {
 <div class="tip"><b>ひとこと</b><span id="tip"></span></div></div>`;
   return page('作業環境を準備しています', main, {
     script: START_SCRIPT,
-    footer: '<span>このタブを閉じても、起動は続きます。</span><nav><a href="/_gekko16/settings">鍵の登録</a><a href="/_gekko16/logout">ログアウト</a></nav>',
+    footer: '<span>このタブを閉じても、起動は続きます。</span><nav><a href="/_gekko16/settings">GitHub との連携</a><a href="/_gekko16/logout">ログアウト</a></nav>',
   });
 }
 
@@ -238,84 +230,71 @@ async function status(user) {
   return json(200, { phase: s?.phase ?? 'starting' });
 }
 
-const SETTINGS_SCRIPT = `
-const form = document.getElementById('f'); const msg = document.getElementById('msg');
-form.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const body = JSON.stringify({ kind: form.kind.value, value: form.value.value.trim() });
-  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))))
-    .map((b) => b.toString(16).padStart(2, '0')).join('');
-  const r = await fetch('/_gekko16/settings', { method: 'POST', headers: { 'content-type': 'application/json', 'x-amz-content-sha256': hash }, body });
-  if (r.status === 401) { location.href = '/_gekko16/login?next=settings'; return; }
-  const j = await r.json().catch(() => ({}));
-  msg.textContent = r.ok ? '登録しました。次に Claude Code を起動したときから使われます。' : ('登録できませんでした: ' + (j.error ?? r.status));
-  msg.classList.toggle('bad', !r.ok);
-  if (r.ok) form.value.value = '';
-});`;
+const SETTINGS_NAV = (user) => `<span>${escapeHtml(user)} さん</span><a href="/_gekko16/logout">ログアウト</a>`;
 
-function settingsPage(user) {
-  return page('鍵の登録', `<div class="card">
-<div class="row"><div class="badge">${gecko('key', 66)}</div><h1 style="font-size:24px">鍵を登録します</h1></div>
-<p class="muted">Claude と GitHub の鍵を、${escapeHtml(user)} さんの作業環境に登録します。鍵は暗号化して保管します。AI からは見えず、この画面にも二度と表示しません。</p>
-<form id="f"><label>種類<select name="kind"><option value="claude-oauth">claude.ai のトークン（sk-ant-oat01- で始まる）</option>
-<option value="github-pat">GitHub の PAT（github_pat_ で始まる）</option></select></label>
-<label>値<input name="value" type="password" autocomplete="off" required></label><button type="submit">登録する</button></form>
-<p id="msg" class="status" role="status"></p><a href="/">トップページへ</a></div>`, { script: SETTINGS_SCRIPT, nav: `<span>${escapeHtml(user)} さん</span><a href="/_gekko16/logout">ログアウト</a>` });
+// 連携の画面。状態は 1 行だけ出す（justLinked: GitHub から戻った直後、error: 失敗の知らせ）
+function settingsPage(user, { linked, configured, justLinked = false, error = '' }) {
+  const state = error
+    ? `<p class="status bad">${error}</p>`
+    : !configured
+      ? '<p class="status bad">GitHub との連携は、まだ用意されていません。管理者に連絡してください。</p>'
+      : justLinked
+        ? '<p class="status">連携しました。次に Claude Code を起動したときから使えます。</p>'
+        : linked ? '<p class="status">連携しています。</p>' : '';
+  const action = !configured ? ''
+    : linked
+      ? '<p class="muted" style="font-size:13px"><a href="/_gekko16/github/connect">もう一度連携する</a>・解除は GitHub の Settings → Applications から</p>'
+      : '<p><a class="button" href="/_gekko16/github/connect">GitHub と連携する</a></p>';
+  return page('GitHub との連携', `<div class="card">
+<div class="row"><div class="badge">${gecko('key', 66)}</div><h1 style="font-size:24px">GitHub との連携</h1></div>
+${linked || justLinked ? '' : '<p class="muted">許可すると、作業環境から GitHub に push できるようになります。トークンは AI からは見えません。</p>'}
+${state}
+${action}
+<a href="/">トップページへ</a></div>`, { nav: SETTINGS_NAV(user) });
 }
 
-// ID トークンのクッキーを確かめる。セッションの利用者と違うか、期限が切れていれば null
-async function idTokenOf(event, user) {
-  const token = cookieOf(event, ID_COOKIE);
-  if (!token) return null;
-  try {
-    const claims = await idVerifier(await config()).verify(token);
-    return claims['cognito:username'] === user ? token : null;
-  } catch {
-    return null;
-  }
-}
-
-// 本人の ID トークンを、ID プールで一時的な資格情報に換える。資格情報は、本人の利用者名をタグに持つ
-async function userSsm(c, idToken) {
-  const logins = { [c.identityProvider]: idToken };
-  const { IdentityId } = await identity.send(new GetIdCommand({ IdentityPoolId: c.identityPoolId, Logins: logins }));
-  const { Credentials: k } = await identity.send(new GetCredentialsForIdentityCommand({ IdentityId, Logins: logins }));
-  return new SSMClient({
-    credentials: { accessKeyId: k.AccessKeyId, secretAccessKey: k.SecretKey, sessionToken: k.SessionToken, expiration: k.Expiration },
-  });
-}
-
-async function settings(user, event) {
+async function settings(user, { justLinked = false, error = '' } = {}) {
   if (!(await hasWorkspace(user))) return NO_WORKSPACE();
-  if (!(await idTokenOf(event, user))) return redirect('/_gekko16/login?next=settings');
-  return settingsPage(user);
+  const configured = Boolean(await githubConfig());
+  let linked = false;
+  if (configured) {
+    try {
+      linked = Boolean(await tokenOf(user));
+    } catch (e) {
+      log({ event: 'github-status-failed', user, name: e.name, message: String(e.message).slice(0, 300) });
+    }
+  }
+  return settingsPage(user, { linked, configured, justLinked: justLinked && linked, error });
 }
 
-async function saveSetting(user, event) {
-  if (!(await hasWorkspace(user))) return json(403, { error: '作業環境がない' });
-  const idToken = await idTokenOf(event, user);
-  if (!idToken) return json(401, { error: 'ログインし直す' });
-  let body;
+async function githubConnect(user) {
+  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  if (!(await githubConfig())) return redirect('/_gekko16/settings');
+  const url = await startLink(user);
+  // AgentCore Identity が返す認可 URL だけに送る（ほかの宛先へは送らない）
+  if (!/^https:\/\/[a-z0-9.-]+\.amazonaws\.com\//.test(url) && !url.startsWith('https://github.com/')) {
+    log({ event: 'github-unexpected-url', user, host: String(url).slice(0, 80) });
+    throw new Error('想定外の認可 URL');
+  }
+  log({ event: 'github-link-started', user });
+  return redirect(url);
+}
+
+async function githubCallback(user, event) {
+  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  const sessionUri = event.queryStringParameters?.session_id ?? '';
+  if (!sessionUri || sessionUri.length > 2048) {
+    return settings(user, { error: 'GitHub からの戻りに、必要な情報がありませんでした。もう一度試してください。' });
+  }
   try {
-    const raw = event.isBase64Encoded ? Buffer.from(event.body ?? '', 'base64').toString() : (event.body ?? '');
-    body = JSON.parse(raw);
-  } catch {
-    return json(400, { error: '本文が JSON ではない' });
+    await completeLink(user, sessionUri);
+  } catch (e) {
+    // 別の利用者が始めた連携を完了しようとしたときも、ここに来る
+    log({ event: 'github-link-failed', user, name: e.name, message: String(e.message).slice(0, 300) });
+    return settings(user, { error: '連携できませんでした。もう一度試してください。' });
   }
-  const spec = CREDENTIALS[body?.kind];
-  const value = String(body?.value ?? '');
-  if (!spec) return json(400, { error: '種類が違う' });
-  if (!value.startsWith(spec.prefix) || value.length > 512 || /\s/.test(value)) {
-    return json(400, { error: `値は ${spec.prefix} で始まる 1 行の文字列にする` });
-  }
-  const c = await config();
-  const ssm = await userSsm(c, idToken);
-  await ssm.send(new PutParameterCommand({
-    Name: `/gekko16/users/${user}/${spec.parameter}`, Type: 'SecureString', KeyId: c.secretsKeyArn,
-    Overwrite: true, Value: value,
-  }));
-  log({ event: 'credential-stored', user, kind: body.kind, length: value.length });
-  return json(200, { ok: true });
+  log({ event: 'github-linked', user });
+  return redirect('/_gekko16/settings?linked=1');
 }
 
 // トップページ。ログインしていなくても開ける
@@ -353,7 +332,11 @@ export async function handler(event) {
     }
     if (path === '/_gekko16/start') return await start(user);
     if (path === '/_gekko16/status') return await status(user);
-    if (path === '/_gekko16/settings') return method === 'POST' ? await saveSetting(user, event) : await settings(user, event);
+    if (path === '/_gekko16/settings' && method === 'GET') {
+      return await settings(user, { justLinked: event.queryStringParameters?.linked === '1' });
+    }
+    if (path === '/_gekko16/github/connect') return await githubConnect(user);
+    if (path === RETURN_PATH) return await githubCallback(user, event);
     if (path === '/_gekko16/logout') return await logout();
     return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
   } catch (e) {

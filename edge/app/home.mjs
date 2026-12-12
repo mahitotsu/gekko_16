@@ -32,8 +32,8 @@ export function landing(user, { hasWorkspace = false, running = false } = {}) {
     ? tile('/code/', '開発環境に入る', running ? '動いています。すぐ開けます。' : '止まっています。1 分ほどで起動します。', 'primary')
     : tile('', '開発環境に入る', 'この利用者には、作業環境がありません。');
   const keys = hasWorkspace
-    ? tile('/_gekko16/settings', '鍵を登録する', 'Claude と GitHub の鍵を登録します。AI からは見えません。')
-    : tile('', '鍵を登録する', 'この利用者には、作業環境がありません。');
+    ? tile('/_gekko16/settings', 'GitHub と連携する', 'ボタン 1 つで、GitHub に push できるようにします。')
+    : tile('', 'GitHub と連携する', 'この利用者には、作業環境がありません。');
   return {
     main: `<div class="home">${banner()}
 <div class="welcome"><h2 id="greet" data-user="${escapeHtml(user)}">こんにちは、${escapeHtml(user)} さん</h2>

@@ -27,7 +27,14 @@ const BASE_IMAGE_VERSION = '4';
 const VPC_CIDR = '10.16.0.0/16';
 const AZ = 'ap-northeast-1a';
 // エージェントと作業環境が名前を引ける宛先。ほかは NXDOMAIN を返す。Microsoft のドメインは入れない
-const ALLOWED_DOMAINS = ['api.anthropic.com', 'github.com', 'api.github.com', '*.amazonaws.com'];
+// Bedrock（bedrock-runtime.ap-northeast-1.amazonaws.com）は *.amazonaws.com に含まれる。
+// *.lambda-url... は、GitHub のトークンの仲介（Gekko16Edge の関数 URL）のため。ホスト名は Edge のデプロイで決まるので、
+// ワイルドカードで許す。Box の中の AI は Box の許可リストに縛られるので、AI から届く先は増えない（実験 10）
+const ALLOWED_DOMAINS = ['github.com', 'api.github.com', '*.amazonaws.com', '*.lambda-url.ap-northeast-1.on.aws'];
+// 推論のモデル。日本国内（東京と大阪）だけで推論する推論プロファイル。費用を抑えるため Haiku だけを許す
+const BEDROCK_PROFILE = 'jp.anthropic.claude-haiku-4-5-20251001-v1:0';
+const BEDROCK_MODEL = 'anthropic.claude-haiku-4-5-20251001-v1:0';
+const BEDROCK_MODEL_REGIONS = ['ap-northeast-1', 'ap-northeast-3'];
 
 export class WorkspaceStack extends Stack {
   // 入口のスタック（edge-stack.ts）が MicroVM を起動するために使う
@@ -122,6 +129,20 @@ export class WorkspaceStack extends Stack {
       }),
     ];
 
+    // 推論（Claude Code が Bedrock を呼ぶ）。Box の外のゲートウェイが実行ロールで署名する。
+    // 推論プロファイルは Haiku だけ。基盤モデルは、このプロファイルを通した呼び出しにだけ許す
+    const profileArn = `arn:${Aws.PARTITION}:bedrock:${Aws.REGION}:${Aws.ACCOUNT_ID}:inference-profile/${BEDROCK_PROFILE}`;
+    const bedrockStatements = [
+      new iam.PolicyStatement({
+        actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+        resources: [profileArn],
+      }),
+      new iam.PolicyStatement({
+        actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+        resources: BEDROCK_MODEL_REGIONS.map((r) => `arn:${Aws.PARTITION}:bedrock:${r}::foundation-model/${BEDROCK_MODEL}`),
+        conditions: { StringEquals: { 'bedrock:InferenceProfileArn': profileArn } },
+      }),
+    ];
     const execRoles = new Map<string, iam.Role>();
     for (const user of props.users) {
       const role = new iam.Role(this, `ExecRole-${user}`, {
@@ -131,6 +152,7 @@ export class WorkspaceStack extends Stack {
       });
       role.addToPolicy(logsStatement);
       ecrPullStatements.forEach((s) => role.addToPolicy(s));
+      bedrockStatements.forEach((s) => role.addToPolicy(s));
       const boxStream = new logs.LogStream(this, `BoxStream-${user}`, {
         logGroup: boxLogs, logStreamName: user, removalPolicy: RemovalPolicy.DESTROY,
       });
@@ -345,7 +367,6 @@ export class WorkspaceStack extends Stack {
         fileSystemId: fileSystem.fileSystemId,
         accessPointId: accessPoints.get(user)!.accessPointId,
         logGroup: microvmLogs.logGroupName,
-        tokenParameter: `/gekko16/users/${user}/claude-oauth-token`,
       };
       new ssm.StringParameter(this, `Config-${user}`, {
         parameterName: `/gekko16/users/${user}/config`,

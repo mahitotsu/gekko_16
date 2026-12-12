@@ -7,6 +7,7 @@
     "node": ">=24"
   },
   "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "^3.1189.0",
     "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1189.0",
     "@aws-sdk/client-cognito-identity": "^3.1189.0",
     "@aws-sdk/client-lambda-microvms": "^3.1189.0",

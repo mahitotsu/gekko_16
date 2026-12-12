@@ -4,9 +4,12 @@
 #   それは捨て、Box のプロファイルが指す本体（拡張と同じ版）を使う。
 # - ターミナルからは、`box-claude -p "こんにちは"` のように Claude Code の引数だけを渡して使う。
 # - プロファイルは、root が持つ原本の写しを使う（下の install）。
-# - 本物のトークン（claude.ai と GitHub の PAT）は、実行のたびに実行ロールで Parameter Store から読み、
-#   box run の環境にだけ渡す。ディスクには書かない。Box の中のエージェントには、偽の値だけが見える。
-# - GitHub の PAT がなければ、プロファイルから github の経路を消して動く。
+# - 推論は Bedrock。Box の外のゲートウェイが実行ロールで署名するので、Claude の鍵は要らない。
+#   モデルは Haiku 4.5 に固定する（/model でどれを選んでも Haiku。IAM も Haiku だけを許す）。
+# - GitHub のトークンは、実行のたびに、トークンの仲介（Lambda の関数 URL）から受け取り（gekko16-github-token）、box run の環境にだけ渡す。
+#   仲介は、呼び出し元のロールで利用者を決め、AgentCore Identity のトークンボールトから本人のトークンを返す（実験 10）。
+#   ディスクにもコマンドラインにも書かない。Box の中のエージェントには、偽の値だけが見える。
+# - GitHub と連携していなければ、プロファイルから github の経路を消して動き、Claude Code に連携の画面の URL を案内させる。
 set -euo pipefail
 
 if [ $# -ge 1 ] && [[ "$1" == */claude ]] && [ -x "$1" ]; then
@@ -19,40 +22,40 @@ if [ ! -r "$SESSION" ]; then
   exit 1
 fi
 
-read -r USER_NAME PARAM REGION < <(python3 -I -c '
+read -r USER_NAME REGION < <(python3 -I -c '
 import json, sys
 s = json.load(open(sys.argv[1]))
-print(s["user"], s["claudeTokenParameter"], s["region"])
+print(s["user"], s["region"])
 ' "$SESSION")
 # ランチャーが形を確かめた値だが、sed に渡す前にもう一度確かめる
 if ! [[ "$USER_NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
   echo "box-claude: session.json の利用者名の形が正しくない" >&2
   exit 1
 fi
-GITHUB_PARAM="/gekko16/users/$USER_NAME/github-pat"
 
-ERR=$(mktemp)
-if ! TOKEN=$(aws ssm get-parameter --region "$REGION" --name "$PARAM" --with-decryption \
-      --query Parameter.Value --output text 2>"$ERR"); then
-  echo "box-claude: Parameter Store の $PARAM を読めない。set-credential で格納したかを確かめる" >&2
-  cat "$ERR" >&2
-  rm -f "$ERR"
-  exit 1
-fi
-rm -f "$ERR"
+# モデル。@box/claude が、この 4 つを Box の中へ渡す（claude.import-env）
+MODEL=jp.anthropic.claude-haiku-4-5-20251001-v1:0
+export ANTHROPIC_MODEL="$MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL" \
+  ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY
 
-export CLAUDE_CODE_OAUTH_TOKEN="$TOKEN"
-unset TOKEN
-
-if PAT=$(aws ssm get-parameter --region "$REGION" --name "$GITHUB_PARAM" --with-decryption \
-      --query Parameter.Value --output text 2>/dev/null); then
-  export GIT_GITHUB="x-access-token:$PAT"
+# GitHub のトークン（gekko16-github-token が仲介から受け取る）。連携していなければ、Claude Code に案内を頼む（②）
+KEEP_GITHUB=0
+EXTRA_ARGS=()
+NOTE=$(mktemp)
+if TOKEN=$(/opt/gekko16/bin/gekko16-github-token 2>"$NOTE"); then
+  export GIT_GITHUB="x-access-token:$TOKEN"
   KEEP_GITHUB=1
 else
-  echo "box-claude: $GITHUB_PARAM を読めないので、GitHub への経路なしで動く" >&2
-  KEEP_GITHUB=0
+  rc=$?
+  cat "$NOTE" >&2
+  if [ "$rc" = 3 ]; then
+    EXTRA_ARGS=(--append-system-prompt "この作業環境は、まだ GitHub と連携していません。そのため github.com には届きません。GitHub の操作（clone、fetch、push、pull request など）が必要になったら、試す前に利用者へ次のように伝えてください。「$(head -c 400 "$NOTE" | tr -d '\n') 連携した後、Claude Code の新しい会話を始めると使えます。」")
+  fi
+  echo "box-claude: GitHub への経路なしで動く" >&2
 fi
-unset PAT
+rm -f "$NOTE"
+unset TOKEN
 export PATH=/usr/local/bin:/usr/bin:/bin
 # Box は、自分以外のユーザーが持つプロファイルを読まない。root が持つ原本を、実行のたびに利用者のフォルダへ写す。
 # 毎回上書きするので、写しを書き換えても次の実行で原本に戻る
@@ -88,4 +91,4 @@ with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
 os.replace(tmp, path)
 PY
 
-exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "$@"
+exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "${EXTRA_ARGS[@]}" "$@"

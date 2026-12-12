@@ -15,5 +15,7 @@
   "editor.cursorBlinking": "smooth",
   "editor.cursorSmoothCaretAnimation": "on",
   "editor.smoothScrolling": true,
-  "workbench.list.smoothScrolling": true
+  "workbench.list.smoothScrolling": true,
+  "git.terminalAuthentication": false,
+  "github.gitAuthentication": false
 }

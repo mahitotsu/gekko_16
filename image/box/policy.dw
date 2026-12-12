@@ -1,5 +1,5 @@
 // 作業環境の Box のポリシー。Box CLI の @box/scoped を元に、IMDS とリンクローカルのアドレスを拒む規則を足した。
-// 通信の許可は、pack の経路（api.anthropic.com）がポリシーに足す。ほかの宛先は、規則がないので拒否される。
+// 通信の許可は、pack の経路（bedrock-runtime.ap-northeast-1.amazonaws.com と github.com）がポリシーに足す。ほかの宛先は、規則がないので拒否される。
 
 // Box のシェルは、エージェントが渡したコマンドを動かせる。コマンドが触る各ファイルは、それぞれ判定される
 @id("shell_commands")
