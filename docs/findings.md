@@ -5,7 +5,7 @@
 ## 要旨
 - **Box と EFS は、追加の OS 権限 `ALL` を付けた MicroVM でだけ動いた（実験 1・2）。** 権限を付けない MicroVM では、root でも Box が起動せず、EFS もマウントできなかった。
 - **ブラウザだけで、2 人が別々の作業環境から、Box の中の Claude Code を使えた（実験 4・6）。** ターミナルでも拡張のチャット欄でも推論でき、ログインの画面は出なかった。CloudFront の関数が、署名付きのクッキーで利用者を決め、本人の MicroVM にだけ中継した。起動を待つ時間は 1 分ほどだった。
-- **秘密は、Box の中に見えず、本人の実行ロールのほかは復号できなかった（実験 5・7）。** Box の中から GitHub に push でき、PAT と claude.ai のトークンは、Box の中には本物と違う値だけが見えた。専用の KMS の鍵にすると、アカウントの管理者も復号できなかった。
+- **鍵は Box の中に見えず、本人の分しか渡らなかった（実験 5・7・10）。** PAT のときは、Box の中に本物と違う値だけが見え、専用の KMS の鍵で管理者の復号も拒否された。GitHub App の 3LO に替えた後も、Box の中の Claude Code から push できた。作業環境の権限では、AgentCore Identity を直接は呼べなかった。推論は Bedrock の Haiku 4.5 に固定し、ほかのモデルは IAM が拒否した。
 - **起動とトークンの発行は CloudTrail のデータイベントに、Box の判定記録は利用者ごとの CloudWatch Logs に残せた（実験 4・5）。** 起動の記録は、既定の管理イベントには残らない。Claude Code 自身のファイル操作は、判定の対象にならない。DNS Firewall のログでは、利用者を見分けられない（送信元が、コネクタの ENI の IP になる）。
 - **人は作業環境の中で Docker Compose を使えたが、AI はサーバーもコンテナも使えなかった（実験 8・9）。** AI は 127.0.0.1 に届かず、`docker` もポリシーで拒否された。人が動かしたサーバーやコンテナは、手元のブラウザでは見られなかった。
 
@@ -310,3 +310,39 @@ R-2（動いている作業環境で VS Code を開き直す）と R-3（一時�
 1. `cd infra && npx cdk deploy Gekko16Workspace -c users=<利用者名,…>` で、イメージを作り直す。動いている作業環境は古い版のままなので、終了してから開き直す。
 2. 端末で、[edge/README.md](../edge/README.md) の「コンテナを使う」の手順で nginx を動かし、`curl http://127.0.0.1:8080/` を実行する。
 3. 拡張の Claude Code に、`docker ps` を頼む。Box の判定記録（/gekko16/box）で、拒否の記録を確かめる。
+
+## 実験 10（2026-12-12〜13）
+### 条件
+- **推論:** Claude Code を Bedrock で動かした。Box の pack `@box/bedrock`（`sign-in = "aws"`）で、Box の外のゲートウェイが実行ロールで署名する。モデルは推論プロファイル `jp.anthropic.claude-haiku-4-5-20251001-v1:0` に固定した。実行ロールの IAM は、このプロファイルと、その経由の基盤モデルだけを許した（[workspace-stack.ts](../infra/lib/workspace-stack.ts)）。
+- **GitHub:** GitHub App を 1 つ作った。権限は Contents の読み書きで、ユーザートークンの期限切れを有効にした。AgentCore Identity に、ワークロード ID と GitHub の資格情報プロバイダーを作った。App のシークレットは、Secrets Manager の利用者が管理するシークレットに置いた（[edge-stack.ts](../infra/lib/edge-stack.ts)）。
+- **受け渡し:** トークンの仲介の Lambda（IAM 認証の関数 URL）を置いた（[broker.mjs](../edge/app/broker.mjs)）。作業環境には、トークンを受け取るスクリプトと、ターミナル用の git の credential helper を入れた（イメージ 12.0、[image/bin/](../image/bin/)）。DNS Firewall に `*.lambda-url.ap-northeast-1.on.aws` を足した。
+- **利用者:** alice。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| B-1 | Haiku 4.5 を Bedrock で呼べるか | 合格。Converse で応答が返り、VS Code の拡張のチャットでも応答した |
+| B-2 | Haiku 4.5 のほかのモデルを、実行ロールで呼べるか | 呼べなかった。ポリシーシミュレーターで、Sonnet 4.6 と Opus 4.6 の推論プロファイルは暗黙の拒否だった |
+| B-3 | Claude の 5 系を使えるか | 使えなかった。Haiku 5.5 などは、東京、米国、欧州、シドニー、大阪のどこでも利用契約を結べず（`agreementAvailability` が `NOT_AVAILABLE`）、呼び出しは「not available for this account」で拒否された |
+| G-1 | 設定の画面から GitHub と連携できるか | 合格。「GitHub と連携する」から GitHub で許可し、12 秒で画面に戻って連携済みになった |
+| G-2 | Box の中の Claude Code から push できるか | 合格。App を入れたリポジトリに、コミットを push できた |
+| G-3 | ターミナルの git でトークンが使われるか | トークンは渡った。App を入れていないリポジトリは、private でも public でも 403（`Write access to repository not granted`）で断られた。App を入れた後の clone は、まだ試していない |
+| G-4 | 作業環境の実行ロールが、AgentCore Identity と App のシークレットに届くか | 届かなかった。alice と bob の実行ロールで、トークンを得る API（`GetWorkloadAccessTokenForUserId` など 4 つ）と `GetSecretValue` は暗黙の拒否、仲介の関数の呼び出しだけが許可だった |
+
+### ほかに分かったこと
+- **作業環境の curl（AL2023）は、`--aws-sigv4` で署名できた。** 資格情報は、curl の設定として標準入力で渡した。コマンドラインに出さずに済む。
+- **連携はリンク（GET）で始める必要がある。** 画面の CSP の `form-action 'self'` は、フォームの送信の後に GitHub へ移る動きを止める。
+- **ターミナルの git は、1 回の操作で credential helper を 2 回呼んだ。** 仲介の記録には、同じ時刻の受け渡しが 2 件ずつ残った。
+- **VS Code の拡張は、最初の応答までモデルの名前を「Sonnet」と表示した。** 応答の後は Haiku の表示に変わった。実際に使うモデルは Haiku 4.5 だけである（B-2）。
+- **まだ試していないこと:** 次の 4 つ。
+  - alice が始めた連携を、bob が完了させられないこと
+  - 管理者がトークンを取り出せるか
+  - 8 時間後のトークンの更新
+  - Box の中に偽の値しか見えないこと（3LO のトークンで）
+
+### 再現の手順
+1. GitHub で GitHub App を作る。権限は Contents の Read and write にし、試すリポジトリにインストールする。手順は [edge/README.md](../edge/README.md) にある。
+2. `cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c users=<利用者名,…> -c githubClientId=<Client ID>` でデプロイする。
+3. 出力の `GithubCallbackUrl` を App の Callback URL に登録し、Secrets Manager の `gekko16/github-app` に App のシークレットを入れる。
+4. 設定の画面で連携し、作業環境の Claude Code に push を頼む。仲介の記録（`/gekko16/edge/broker`）で、受け渡しを確かめる。
+

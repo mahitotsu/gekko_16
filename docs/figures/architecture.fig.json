@@ -1,7 +1,7 @@
 {
   "kind": "grid",
   "title": "推奨構成の全体図",
-  "desc": "開発者はブラウザで CloudFront の入口を開き、Cognito でログインする。入口は本人の Lambda MicroVM にだけ、トークンを付けて中継する。MicroVM の中ではブラウザの VS Code が動き、作業ディレクトリは EFS にある。Claude Code は Strands Box の中で動き、外への通信は Box のゲートウェイが許可リストで判定し、推論の認証情報を Parameter Store から付けてから、公開 IP 1 つの VPC の出口と DNS Firewall を通って出る。判定記録は CloudWatch Logs に送る。秘密は専用の KMS の鍵で暗号化し、本人の実行ロールだけが復号できる。入口の詳細は別の図にある。",
+  "desc": "開発者はブラウザで CloudFront の入口を開き、Cognito でログインする。入口は本人の Lambda MicroVM にだけ、トークンを付けて中継する。MicroVM の中ではブラウザの VS Code が動き、作業ディレクトリは EFS にある。Claude Code は Strands Box の中で動き、外への通信は Box のゲートウェイが許可リストで判定する。GitHub のトークンは、AgentCore Identity から仲介の Lambda を通して本人の分だけ受け取り、ゲートウェイが付ける。推論は Bedrock に、実行ロールで署名して送る。通信は、公開 IP 1 つの VPC の出口と DNS Firewall を通って出る。判定記録は CloudWatch Logs に送る。入口の詳細は別の図にある。",
   "nodes": [
     {
       "id": "dev",
@@ -30,7 +30,7 @@
       "icon": "icons/cognito.svg",
       "lines": [
         "Amazon Cognito",
-        "ログイン・ID プール"
+        "ログイン"
       ]
     },
     {
@@ -64,13 +64,13 @@
       ]
     },
     {
-      "id": "ps",
+      "id": "br",
       "row": 3,
       "col": 0,
-      "icon": "icons/systems-manager.svg",
+      "icon": "icons/lambda.svg",
       "lines": [
-        "Parameter Store",
-        "本人のパスに秘密"
+        "仲介 Lambda",
+        "本人の分だけ渡す"
       ]
     },
     {
@@ -129,17 +129,17 @@
       "icon": "icons/bedrock.svg",
       "lines": [
         "推論先",
-        "Bedrock・Anthropic"
+        "Bedrock（Haiku 4.5）"
       ]
     },
     {
-      "id": "kms",
+      "id": "ac",
       "row": 4,
       "col": 0,
-      "icon": "icons/kms.svg",
+      "cls": "k1",
       "lines": [
-        "AWS KMS",
-        "本人のロールだけ復号"
+        "AgentCore Identity",
+        "GitHub のトークン"
       ]
     }
   ],
@@ -185,9 +185,9 @@
       "label": "通信を頼む"
     },
     {
-      "from": "ps",
+      "from": "br",
       "to": "gw",
-      "label": "起動時に読む",
+      "label": "起動時に受け取る",
       "dotted": true
     },
     {
@@ -217,9 +217,9 @@
       "label": "認証を付けて呼ぶ"
     },
     {
-      "from": "ps",
-      "to": "kms",
-      "label": "復号を頼む",
+      "from": "br",
+      "to": "ac",
+      "label": "本人の分を求める",
       "dotted": true
     }
   ],

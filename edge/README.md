@@ -3,10 +3,10 @@
 **この文書の読み手:** 作業環境を使う開発者と、入口を用意する管理者。開発者の PC にはブラウザだけがあればよく、AWS の資格情報も道具も要らない。
 
 ## 要点
-- 管理者から渡された URL をブラウザで開くと、トップページが出る。ログインすると、開発環境（MicroVM の中の VS Code）、鍵の登録、gekko_16 の紹介ページへ進める。
+- 管理者から渡された URL をブラウザで開くと、トップページが出る。ログインすると、開発環境（MicroVM の中の VS Code）、GitHub との連携、gekko_16 の紹介ページへ進める。
 - VS Code は `https://<ドメイン>/code/` にある。
 - 作業環境が止まっていれば、起動待ちの画面が出て、自動で起動する。通常は 1 分ほどで使い始められる。
-- GitHub の PAT は、ブラウザの画面から 1 度だけ格納する。Claude の推論は Bedrock で、鍵は要らない。値は暗号化して保存され、画面には二度と出ない。
+- GitHub は、ブラウザの画面のボタン 1 つで連携する。鍵を発行したり貼り付けたりしない。Claude の推論は Bedrock で、鍵は要らない。
 
 ## 開発者の手順
 
@@ -22,14 +22,17 @@ VS Code は英語の表示に固定している。作業のファイルは `/wor
 ### Claude Code の推論
 推論は Amazon Bedrock の Claude Haiku 4.5（推論プロファイル `jp.anthropic.claude-haiku-4-5-20251001-v1:0`）で行う。作業環境の実行ロールで署名するので、Claude の鍵の登録は要らない。`/model` でほかのモデルを選んでも、Haiku で応答する。
 
-### GitHub に push する（任意）
-1. GitHub で、push 先のリポジトリだけに Contents の読み書きを許す fine-grained PAT を作る。
-2. トップページの「鍵を登録する」を押す（`https://<ドメイン>/_gekko16/settings`）。ログインから 1 時間を過ぎていると、ログインの画面が出る。パスワードを入れると、設定の画面に戻る。
-3. PAT を貼り付けて「登録する」を押す。
+### GitHub と連携する（任意）
+1. トップページの「GitHub と連携する」を押す（`https://<ドメイン>/_gekko16/settings`）。
+2. 「GitHub と連携する」を押し、GitHub の画面で **Authorize** を押す。
+3. 設定の画面に戻り、「連携しました」と出れば済む。
 
-PAT は `/gekko16/users/<利用者名>/github-pat` に、SecureString で入る。復号できるのは本人の作業環境だけで、管理者も読めない。作業環境の中では、Box のゲートウェイだけが本物を使い、AI エージェントには偽の値が見える。替えるときも、同じ画面で登録し直す。
+連携すると、作業環境の Claude Code とターミナルの git が、GitHub に clone と push をできるようになる。届くのは、管理者が GitHub App をインストールしたリポジトリだけである。ほかのリポジトリは、public でも `Write access to repository not granted`（403）で断られる。
 
-PAT を登録しなければ、Box の中から `github.com` には届かない。
+- **Claude Code:** 連携した後に始めた会話から使える。1 つの会話を 8 時間より長く続けると、GitHub に届かなくなる。そのときは新しい会話を始める。連携していなければ、Claude Code が連携の画面の URL を案内する。
+- **ターミナル:** `git clone https://github.com/<持ち主>/<リポジトリ>` のように、HTTPS の URL で使う。利用者名やパスワードを聞かれない。
+
+トークンは AWS の中（AgentCore Identity）に置かれ、作業環境は使うたびに受け取る。Box の中の AI には偽の値が見える。連携をやめるときは、GitHub の **Settings** → **Applications** で、App の許可を取り消す。
 
 ### VS Code の中で Claude Code を使う
 - **チャット欄:** 拡張の Claude Code をそのまま使う。本体は Box の中で動く。
@@ -72,7 +75,25 @@ docker run --rm -p 8080:80 $R/nginx:alpine
    ```
 3. 出力の `Url` を、利用者に渡す。
 
-作業環境を持たない閲覧だけの利用者（デモを見せるリーダーなど）は、`-c viewers=<名前>[,<名前>...]` で足す。閲覧だけの利用者は、ログインしてトップページと紹介ページ（`/about/`）を見られる。開発環境と鍵の登録は使えない。パスワードは、下の手順で同じように決める。
+GitHub との連携を使うときは、先に GitHub App を作る。
+1. GitHub の **Settings** → **Developer settings** → **GitHub Apps** → **New GitHub App** で、次のように作る。
+   - **Homepage URL:** 入口の URL。
+   - **Expire user authorization tokens:** チェックしたまま。
+   - **Webhook** の **Active:** チェックを外す。
+   - **Repository permissions:** **Contents** を **Read and write** にする。
+2. App の **Install App** から、利用者が使うリポジトリのあるアカウントにインストールする。ほかのアカウントや Organization に入れるときは、App を公開（**Make public**）する。
+3. App の Client ID を付けてデプロイする。付け忘れると、GitHub の資源が消える。
+   ```sh
+   npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob -c githubClientId=<Client ID>
+   ```
+4. 出力の `GithubCallbackUrl` を、App の **Callback URL** に登録する。
+5. App で **Generate a new client secret** を押し、値を Secrets Manager の `gekko16/github-app` に入れる。値は画面にも履歴にも残さない。
+   ```sh
+   read -rs S && aws secretsmanager put-secret-value --region ap-northeast-1 \
+     --secret-id gekko16/github-app --secret-string "{\"clientSecret\":\"$S\"}"; unset S
+   ```
+
+作業環境を持たない閲覧だけの利用者（デモを見せるリーダーなど）は、`-c viewers=<名前>[,<名前>...]` で足す。閲覧だけの利用者は、ログインしてトップページと紹介ページ（`/about/`）を見られる。開発環境と GitHub との連携は使えない。パスワードは、下の手順で同じように決める。
 ```sh
 npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob -c viewers=carol
 ```
@@ -99,7 +120,7 @@ unset P
 3. 利用者の作業環境は、次に新しく起動したときから新しい版になる。一時停止から再開した作業環境は、前の版のままである。
 
 ### 画面の見た目を変える
-入口の画面（起動待ち、鍵の登録、ログアウトなど）の見た目は [ui.mjs](app/ui.mjs) にある。マスコットのヤモリの絵（SVG）、配色（ライトとダーク）、共通の枠を、ここでまとめて変える。外部のフォントや画像は読まない（画面の CSP が許さない）。
+入口の画面（起動待ち、GitHub との連携、ログアウトなど）の見た目は [ui.mjs](app/ui.mjs) にある。マスコットのヤモリの絵（SVG）、配色（ライトとダーク）、共通の枠を、ここでまとめて変える。外部のフォントや画像は読まない（画面の CSP が許さない）。
 
 ログインの画面は Cognito の画面で、ロゴと、Cognito が決めたクラスの CSS だけを変えられる。文言は英語のままで、外側の灰色の背景は変えられない。CSS は [edge-stack.ts](../infra/lib/edge-stack.ts) の `LOGIN_CSS`、ロゴは [branding/logo.png](branding/logo.png) にある。ヤモリの絵を変えたら、ロゴも作り直す。
 
@@ -130,7 +151,6 @@ unset P
 - 起動とトークンの更新は、SQS（FIFO）とワーカーの Lambda が行う。トークンは 45 分ごとに発行し直す。作業環境が止まると、KVS の行を消す。
 - ワーカーは、操作用のロールを、利用者名を SourceIdentity にして引き受ける。CloudTrail では、`RunMicrovm` などを利用者ごとに辿れる。
 - 作業環境が予定外に終わると、KVS の行は次の更新まで残る。そのとき中継が 5xx になるので、CloudFront のエラー応答で `/_gekko16/unavailable` を返し、起動待ちの画面へ送る。
-- 秘密の格納は、画面の Lambda が、本人の ID トークンを Cognito の ID プールで資格情報に換えて行う。暗号化は専用の KMS の鍵（`alias/gekko16-secrets`）で、本人の実行ロールだけが復号できる。管理者が読むには鍵のポリシーの書き換えが要り、CloudTrail に残る（[設計書 5-5](../docs/design.md#利用者が預ける鍵はgithub-の-pat-だけにする)）。
-- 鍵を作る前に格納した秘密は、AWS 管理の鍵のままである。利用者に、設定の画面で格納し直してもらう。
+- GitHub との連携は、画面の Lambda が、セッションのクッキーで決めた本人として AgentCore Identity で始めて完了させる。作業環境は、トークンの仲介（IAM 認証の関数 URL）を実行ロールで呼んで受け取る。仲介は、呼び出し元のロールで利用者を決める。作業環境の実行ロールは、AgentCore Identity を直接は呼べない（[設計書 5-5](../docs/design.md#github-のトークンはボタン-1-つの連携で得てagentcore-identity-に置く)）。
 - VS Code には、ビルドのときに手を入れている。workspace trust の確認を切り、Marketplace の URL を空にしている。VS Code の版を上げると、手直しが効かなくなりうる。ビルドは、書き換えた箇所の数が合わなければ止まる（[設計書 5-2](../docs/design.md#5-2-ui-は公式のブラウザ版-vs-code-を第一候補にしライセンスの確認を条件にする)）。
-- ログは、`/gekko16/edge/web`、`/gekko16/edge/worker`、CloudFront のアクセスログ（S3）にある。
+- ログは、`/gekko16/edge/web`、`/gekko16/edge/worker`、`/gekko16/edge/broker`（トークンの受け渡し）、CloudFront のアクセスログ（S3）にある。

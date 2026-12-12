@@ -42,7 +42,7 @@
 | 要素 | 役割 | 使うもの |
 |---|---|---|
 | 入口 | 利用者を決め、本人の MicroVM へトークンを付けて中継する | CloudFront、CloudFront Functions、KeyValueStore |
-| ログインと画面 | ログイン、起動待ちの画面、秘密の格納 | Amazon Cognito（ユーザープールと ID プール）、Lambda（関数 URL） |
+| ログインと画面 | ログイン、起動待ちの画面、GitHub との連携 | Amazon Cognito（ユーザープール）、Lambda（関数 URL） |
 | 起動と更新 | MicroVM の起動と再開、トークンの発行と更新 | SQS FIFO、Lambda、EventBridge Scheduler |
 | MicroVM | 1 人 1 台の作業環境 | Lambda MicroVMs |
 | UI | ブラウザで使う VS Code | `code serve-web`（条件付き。[5-2](#5-2-ui-は公式のブラウザ版-vs-code-を第一候補にしライセンスの確認を条件にする)） |
@@ -52,7 +52,7 @@
 | 作業領域 | 8 時間を超えて残る作業ディレクトリ | Amazon EFS（利用者ごとのアクセスポイント） |
 | Git | ソースコードの置き場所 | GitHub |
 | 推論 | Claude Code のモデルを、会社の AWS アカウントで呼ぶ | Amazon Bedrock（Claude Haiku 4.5） |
-| 秘密の保管 | GitHub の PAT を、本人の実行ロールだけが復号できる形で置く | Parameter Store、AWS KMS（専用の鍵 1 つ） |
+| GitHub の連携 | 利用者ごとの GitHub のトークンを置き、本人の作業環境にだけ渡す | AgentCore Identity（トークンボールト）、GitHub App、Lambda（仲介） |
 | 記録 | 判定、AWS の操作、モデル呼び出し | CloudWatch Logs、CloudTrail、Bedrock の呼び出しログ |
 
 ## 5. インターフェースとデータ
@@ -137,7 +137,7 @@ Box は、エージェントを Linux の名前空間と seccomp で囲む。外
 | 設定 | 内容 |
 |---|---|
 | 宛先 | 推論先（5-5）、GitHub、パッケージの置き場所など、プロジェクトが許可するものだけを書く |
-| 認証情報 | 推論の認証情報と GitHub の PAT は、ゲートウェイが Box の外で付ける。エージェントには偽の値だけが見える |
+| 認証情報 | 推論の認証情報と GitHub のトークンは、ゲートウェイが Box の外で付ける。エージェントには偽の値だけが見える |
 | メタデータ | IMDS（169.254.169.254）への通信を `forbid` で禁じる |
 | 移行 | 試行中は `log_only` で判定だけを記録し、誤検知を減らしてから `enforce` に切り替える |
 | そろえ方 | プロファイルと pack（Box の設定とポリシーをまとめた部品）を Git で管理し、MicroVM のイメージに焼き込む |
@@ -166,26 +166,35 @@ Bedrock の宛先（`bedrock-runtime.ap-northeast-1.amazonaws.com`）は、DNS F
 
 Anthropic のモデルを Bedrock で初めて使うときは、アカウントで利用の申請と、Marketplace の利用契約が要る。どちらも、アカウントで 1 回だけ行う。Claude の 5 系（Haiku 5.5 など）は、2026 年 12 月の時点で、このアカウントでは利用契約を結べず（`agreementAvailability` が `NOT_AVAILABLE`）、呼び出しも拒否された。東京のほか、米国、欧州、シドニー、大阪でも同じだった。このため、これまで利用実績のある Haiku 4.5 を使う。5 系を使うには、AWS への問い合わせが要る。
 
-#### 利用者が預ける鍵は、GitHub の PAT だけにする
-GitHub の PAT の本物は、Box の外のゲートウェイだけが持つ。エージェントには偽の値を渡し、ゲートウェイが github.com への要求にだけ本物を付ける（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。MicroVM の中で、Box の中の値が本物と違うことを確かめた（[実験の記録](findings.md)）。PAT は、開発者が GitHub で発行し、自分専用の Parameter Store の暗号化パラメータに置く。手順は次のとおり。
+#### GitHub のトークンは、ボタン 1 つの連携で得て、AgentCore Identity に置く
+利用者は鍵を発行しない。入口の設定の画面で「GitHub と連携する」を押し、GitHub の画面で許可するだけで済む。この連携は、OAuth の認可コードフロー（ユーザーが同意する 3-legged OAuth。以下 3LO）である。GitHub 側には GitHub App を 1 つ作り、利用者の認可でユーザートークンを得る。トークンは Amazon Bedrock AgentCore Identity のトークンボールトに置く（[AgentCore Identity](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity.html)）。理由は次の 3 つである。
 
-1. **発行する:** GitHub の設定の画面で、PAT（fine-grained）を作る。
-2. **格納する:** 入口の設定の画面に貼り付ける。画面の Lambda は、本人の ID トークンを、Cognito の ID プールで一時的な資格情報に換える。その資格情報で、本人のパス（`/gekko16/users/<利用者>/github-pat`）に SecureString として書く。画面の Lambda 自身には、書く権限がない。値はログにも画面にも出さない。
-3. **読む:** ラッパーが Box を起動するたびに、利用者ごとの実行ロールでこれを読み、`box run` の環境にだけ渡す。ディスクには書かない。イメージのビルドのときには読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
+- **鍵を手で扱わない:** 発行、貼り付け、更新の手順がなく、鍵を取り違える余地もない。
+- **短命で範囲が狭い:** GitHub App のユーザートークンは 8 時間で切れ、ボールトが更新する。触れるのは、App をインストールしたリポジトリだけである。
+- **GitHub 側で止められる:** 利用者は、GitHub の設定（Applications）で許可を取り消せる。
 
-格納と復号の流れは、次の図のとおりである。
+連携と取り出しの流れは、次の図のとおりである。
 
-![秘密の格納と復号の流れ。画面の Lambda は本人の ID トークンを ID プールで資格情報に換えて書き、作業環境は本人の実行ロールで復号して読む](figures/seq-secret.svg)
+![GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の実行ロールの本人の分だけを返す](figures/seq-github-link.svg)
 
-書ける先は、IAM が本人のパスに限る。ID プールは、Cognito の利用者名を、資格情報のタグ `username` に写す。ID プールのロールは、`/gekko16/users/${aws:PrincipalTag/username}/` の下にだけ書ける。このため、画面の Lambda のコードに誤りがあっても、他人のパスには書けない。ID トークンの期限は 1 時間なので、ログインから 1 時間を過ぎて設定の画面を開くと、もう一度ログインを求める。
+トークンを読み書きできるのは、利用者を確かに決められる 2 つの Lambda だけにする。AgentCore Identity の `GetWorkloadAccessTokenForUserId` は、渡された利用者の ID を検証しない（[AWS 管理ポリシーの注意](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-iam-awsmanpol.html)）。この権限を作業環境の実行ロールに与えると、alice の環境から bob を名乗れてしまう。そこで、利用者を次の 2 か所だけで決める。ボールトの中では、どちらも `gekko16-<利用者名>` という同じ ID を使う。
 
-暗号化は、専用の KMS の鍵 1 つで行う。鍵のポリシーで、復号は本人の実行ロールに、暗号化は ID プールのロールに、それぞれ本人のパスのパラメータに限って許す。パラメータの ARN は、SSM が暗号化のコンテキストに入れる。利用者ごとに鍵を分けず、条件の変数 `${aws:PrincipalTag/username}` で分ける。実行ロールには、利用者名のタグを付けておく。利用者が増えても、鍵のポリシーは変わらない。
+- **連携（画面の Lambda）:** 署名付きのセッションのクッキーで利用者を決め、認可を始め、GitHub から戻ったときに完了させる（`CompleteResourceTokenAuth`）。始めた人と完了させる人が違えば、AgentCore Identity が拒否する。
+- **取り出し（仲介の Lambda）:** IAM 認証の関数 URL で受け、呼び出し元のロールの ARN（`gekko16-exec-<利用者名>`）で利用者を決める。要求の本文は見ない。
 
-この鍵のポリシーは、アカウントの管理者にも復号を許さない。AdministratorAccess のロールで値を読もうとすると、KMS が拒否した。管理者が読むには、鍵のポリシーを書き換える必要がある。その操作は、CloudTrail に `PutKeyPolicy` として残る。鍵のポリシーの書き換えそのものは管理者に残すので、鍵を管理できなくなることはない（[実験の記録](findings.md)）。
+作業環境の実行ロールに許すのは、仲介を呼ぶことだけである。AgentCore Identity の API と、GitHub App のシークレットは、ポリシーシミュレーターで拒否されることを確かめた（[実験の記録](findings.md)）。作業環境の中では、2 つの経路が仲介からトークンを受け取る。
 
-格納の記録は CloudTrail に残る。値は `HIDDEN_DUE_TO_SECURITY_REASONS` に伏せられる。書いた主体は ID プールのロールで、資格情報を得たときの記録（`AssumeRoleWithWebIdentity`）に、利用者名のタグが残る。復号の記録には、本人の実行ロールとパラメータの ARN が残る（[実験の記録](findings.md)）。
+- **Claude Code（Box の中）:** ラッパーが Box を起動するたびに受け取り、`box run` の環境にだけ渡す。ゲートウェイが github.com への要求にだけ本物を付け、エージェントには偽の値が見える（[egress](https://github.com/strands-agents/box/blob/main/docs/user/egress.md)）。連携していなければ、github.com への経路を消して起動し、連携の画面の URL を利用者に伝えるよう Claude Code に指示する。
+- **ターミナルの git（Box の外）:** git の credential helper が、github.com の認証を求められるたびに受け取る。保存はしない。使うのは利用者自身の git だけで、Box の中のエージェントは helper にも仲介にも届かない。
 
-読む側の実行ロールも、本人のパスに限る。他人のパラメータは、読めない（実験 6 の E-6）。PAT を更新するときは、同じ画面で上書きする。
+ディスクにはトークンを書かない。イメージのビルドのときにも読まない。ビルドのときの状態はスナップショットになり、同じイメージから起動する全員に配られるからである。
+
+この方式では、2 つの保証を手放す。
+
+- **管理者も読めない:** PAT を専用の KMS の鍵で守っていた方式では、管理者も読めなかった。AgentCore Identity の権限を持つ管理者は、利用者の ID を指定してトークンを取り出せる見込みである（推定。未確認）。代わりに、トークンは短命で範囲が狭く、GitHub 側で取り消せる。
+- **1 つのトークンが Box の起動時に固定される:** Claude Code の 1 つの会話を 8 時間より長く続けると、トークンの期限が切れて GitHub に届かなくなる（推定）。新しい会話を始めれば、新しいトークンを受け取る。
+
+App をインストールしていないリポジトリは、public でも、ターミナルの git で clone できない。トークンを付けると、GitHub が 403 を返すからである（[実験の記録](findings.md)）。トークンを付けずに試し直すかは未決である（[10 節](#10-未決事項)）。
 
 ### 5-6. 記録は 4 つのログを、利用者に結び付けて集める
 「誰が何をしたか」を辿るため、実行ロールを利用者ごとに分け、MicroVM のログストリーム名に利用者名を入れる。少人数のチームなら、ロールの数は管理できる（推定）。各ログと利用者の結び付けは、次のとおり。
@@ -243,9 +252,10 @@ EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る
 | 入口 | CloudFront と関数 | API Gateway の WebSocket API | 要求をメッセージに分けて扱い、VS Code の HTTP と WebSocket をそのまま中継できない | 同上 |
 | 入口 | 従量課金の CloudFront | 定額の Free プラン | KVS を使えない | 利用量に比例して課金される |
 | 終了の検知 | カスタムエラー応答 | Lambda@Edge の origin response | us-east-1 への複製と費用が増える | 5xx のたびに、起動待ちの画面を通る |
-| 秘密の書き込み | ID プールの本人の資格情報 | 画面の Lambda が全員分を書く | 他人のパスに書かないことを、Lambda のコードだけが守る | 設定の画面で、1 時間ごとにログインし直す |
-| 秘密の鍵 | 専用の鍵 1 つと、利用者名の条件 | AWS 管理の鍵（`aws/ssm`） | アカウントの管理者が、記録に残る操作 1 回で誰の秘密でも読める | 鍵 1 つにつき月 1 ドル |
-| 秘密の鍵 | 専用の鍵 1 つと、利用者名の条件 | 利用者ごとの鍵 | 鍵のポリシーの条件で分けるのと強さが変わらず、鍵の数だけ費用と管理が増える | 鍵のポリシーを誤ると、全員の分に及ぶ |
+| GitHub の鍵 | GitHub App の 3LO と AgentCore Identity | 利用者が PAT を発行して貼る（Parameter Store と専用の KMS の鍵） | 利用者が鍵を発行し、期限と範囲を自分で管理する。長命の鍵が残りやすい | 管理者がトークンを取り出せる見込み。App を入れたリポジトリにしか届かない |
+| トークンの受け渡し | 仲介の Lambda が、呼び出し元のロールで利用者を決める | 実行ロールに AgentCore Identity の権限を与える | 利用者の ID を検証しない API なので、alice の環境から bob を名乗れる | Lambda が 1 つ増える |
+| 仲介の入口 | IAM 認証の関数 URL | API Gateway の HTTP API | DNS Firewall を変えずに済むが、`*.amazonaws.com` で既にどのアカウントの API にも届くので、守りは変わらない。資源が増える | DNS Firewall に `*.lambda-url.ap-northeast-1.on.aws` を足す（ホスト名がデプロイで決まるため） |
+| 仲介の入口 | IAM 認証の関数 URL | Lambda の Invoke API | 関数の側で、呼び出し元が分からない | 同上 |
 | UI | `code serve-web` | code-server | 本家と違い、拡張は Open VSX からに限られる | ライセンスの確認が要る |
 | コンテナのイメージ | ECR のプルスルーキャッシュ | DNS Firewall で Docker Hub を許す | 出口の許可リストが広がる。Docker Hub の取得の回数の制限を受ける | Docker Hub にだけあるイメージは取れない。イメージの名前を ECR の名前に書き換える |
 | 動作の確認 | 人は作業環境の中、AI は外の検証の環境 | 入口で、開発用のポートにも中継する | 外から届く対象が、VM の中で立てたサーバーすべてに広がる。パスの先頭に入口の経路が付くので、絶対パスで資源を読むアプリは壊れる | 検証の環境を、別に作って守る必要がある |
@@ -272,7 +282,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | 推論 | Bedrock の入出力のトークン数に比例 | Haiku 4.5 だけを許す。呼び出しログで測る |
 | 作業領域（EFS） | 保存した容量に比例 | マウントターゲットに固定費はない。PoC は 1 つの AZ に置く（[EFS の料金](https://aws.amazon.com/efs/pricing/)） |
 | 入口（CloudFront、関数、KVS、Lambda、SQS、Cognito） | 少人数ならほぼ 0 | 関数と KVS の読み出しは月 200 万回まで無料。KVS の書き込みは 1,000 回あたり 1 ドルで、動いている MicroVM ごとに 45 分に 1 回（[CloudFront の料金](https://aws.amazon.com/cloudfront/pricing/)） |
-| 認証情報の保管 | 鍵 1 つで月 1 ドル | Parameter Store の標準のパラメータは追加料金なし（[Systems Manager の料金](https://aws.amazon.com/systems-manager/pricing/)）。KMS の鍵は月 1 ドルで、暗号化と復号は 1 万回あたり 0.03 ドル（[KMS の料金](https://aws.amazon.com/kms/pricing/)） |
+| GitHub の連携 | トークンの要求の回数に比例 | Runtime と Gateway を通さずに使うので、AgentCore Identity のトークンの要求が課金される（[AgentCore の料金](https://aws.amazon.com/bedrock/agentcore/pricing/)）。要求は、Box の起動と git の操作のたびに起きる。App のシークレットを置く Secrets Manager は 1 つにつき月 0.40 ドル（[Secrets Manager の料金](https://aws.amazon.com/secrets-manager/pricing/)） |
 
 ## 8. リスクと対策
 | リスク | 影響 | 対策 |
@@ -310,7 +320,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 新しく作るため、既存からの移行はない。展開は、次の順に進める。
 
 1. Box と EFS が Lambda MicroVM の中で動くことを確かめる。`ALL` の権限で動くことを確かめた（[実験の記録](findings.md)）。
-2. 1 人分の MicroVM のイメージを作り、ブラウザで VS Code を開けることを確かめる。ブラウザだけの入口で、2 人が同時に別々の作業環境を使え、互いの資源に届かないことを確かめた（[実験の記録](findings.md)）。VS Code 拡張を Box の中で動かせること、拡張がログインの画面を出さないことを確かめた（[実験の記録](findings.md)）。Box の中から GitHub に push でき、PAT がエージェントに見えないことも確かめた（[実験の記録](findings.md)）。
+2. 1 人分の MicroVM のイメージを作り、ブラウザで VS Code を開けることを確かめる。ブラウザだけの入口で、2 人が同時に別々の作業環境を使え、互いの資源に届かないことを確かめた（[実験の記録](findings.md)）。VS Code 拡張を Box の中で動かせること、拡張がログインの画面を出さないことを確かめた（[実験の記録](findings.md)）。Box の中から GitHub に push でき、PAT がエージェントに見えないことも確かめた。その後、PAT を GitHub App の 3LO の連携に替え、Box の中から push できることを確かめた。Box の中に偽の値しか見えないことは、3LO のトークンではまだ確かめていない。渡し方は PAT と同じである（[実験の記録](findings.md)）。
 3. Box のポリシーを `log_only` で動かし、許可リストを固める。
 4. 許可しない宛先への通信が止まること、4 つのログから利用者を辿れることを試験する。
 5. VS Code Server のライセンスを法務に確かめ、UI を決める。
@@ -329,6 +339,9 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
   - 判定記録とデータイベントの保存期間と、読める人の範囲
   - Bedrock の呼び出しログの設定（アカウント単位で、CloudFormation の資源がない。カスタムリソースか手順書か）と、本文を残すか
   - Haiku 4.5 で足りない作業が多いときに、Sonnet を許すか
+  - App を入れていないリポジトリで、ターミナルの git がトークンを付けずに試し直すか
+  - GitHub MCP を使うか。使うなら、AgentCore Gateway の 3LO（トークンが連携とは別になる見込み）と、Box のゲートウェイで同じトークンを付ける方法のどちらにするか
+  - PAT の方式で使っていた資源（Cognito の ID プール、専用の KMS の鍵、保存済みの PAT）を消す時期
   - 動作を確かめる検証の環境の仕組み（CodeBuild、ECS のタスク、GitHub Actions など）。誰が起動できるか、出口の制限、記録、AI からの呼び方、確認用の画面の守り方を決める
   - VS Code の画面が出てから使えるまでの 30 秒ほどを縮める方法（使わない Agent Host を止める、ビルドの時点で拡張の実行環境まで起動しておく、など）
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。

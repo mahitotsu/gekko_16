@@ -1,0 +1,115 @@
+{
+  "kind": "sequence",
+  "title": "GitHub との連携と、トークンの取り出しの流れ",
+  "desc": "連携は、画面の Lambda が、ログインのクッキーで決めた本人として始めて完了させる。GitHub の許可の後、AgentCore Identity がトークンをボールトに置く。始めた人と完了させる人が違えば、AgentCore Identity が拒否する。作業環境は、トークンの仲介を本人の実行ロールで呼ぶ。仲介は、呼び出し元のロールで利用者を決め、その人のトークンだけを返す。",
+  "participants": [
+    {
+      "id": "dev",
+      "name": "開発者",
+      "sub": "ブラウザ"
+    },
+    {
+      "id": "web",
+      "name": "画面 Lambda",
+      "sub": "クッキーで本人"
+    },
+    {
+      "id": "ac",
+      "name": "AgentCore",
+      "sub": "ボールト",
+      "cls": "k1"
+    },
+    {
+      "id": "gh",
+      "name": "GitHub",
+      "sub": "App"
+    },
+    {
+      "id": "br",
+      "name": "仲介 Lambda",
+      "sub": "ロールで本人"
+    },
+    {
+      "id": "mv",
+      "name": "MicroVM",
+      "sub": "実行ロール"
+    }
+  ],
+  "items": [
+    {
+      "from": "dev",
+      "to": "web",
+      "label": "連携する"
+    },
+    {
+      "from": "web",
+      "to": "ac",
+      "label": "認可を始める"
+    },
+    {
+      "from": "ac",
+      "to": "dev",
+      "label": "同意画面へ",
+      "type": "return"
+    },
+    {
+      "from": "dev",
+      "to": "gh",
+      "label": "許可する"
+    },
+    {
+      "from": "gh",
+      "to": "ac",
+      "label": "トークン"
+    },
+    {
+      "from": "ac",
+      "to": "dev",
+      "label": "戻す",
+      "type": "return"
+    },
+    {
+      "from": "dev",
+      "to": "web",
+      "label": "戻る"
+    },
+    {
+      "from": "web",
+      "to": "ac",
+      "label": "完了させる"
+    },
+    {
+      "note": {
+        "over": [
+          "ac"
+        ],
+        "text": "始めた人と違えば拒否"
+      }
+    },
+    {
+      "from": "mv",
+      "to": "br",
+      "label": "求める（署名）"
+    },
+    {
+      "from": "br",
+      "to": "ac",
+      "label": "本人の分を求める"
+    },
+    {
+      "from": "ac",
+      "to": "mv",
+      "label": "本人の分だけ",
+      "type": "return"
+    },
+    {
+      "note": {
+        "over": [
+          "mv"
+        ],
+        "text": "本物は Box の外だけ"
+      }
+    }
+  ],
+  "note": "実線は呼び出し、破線は戻り。作業環境の実行ロールは、AgentCore Identity を直接は呼べない。"
+}

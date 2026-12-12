@@ -4,7 +4,7 @@
 import { gecko } from '../app/ui.mjs';
 
 // 紹介ページで使う図。build.mjs がこの一覧のファイルを docs/figures から写す
-export const FIGURES = ['architecture.svg', 'entry.svg', 'seq-assign.svg', 'seq-egress.svg', 'seq-secret.svg'];
+export const FIGURES = ['architecture.svg', 'entry.svg', 'seq-assign.svg', 'seq-egress.svg', 'seq-github-link.svg'];
 
 const fig = (file, alt, caption) => `<figure><div><a href="assets/${file}" target="_blank" rel="noopener"><img src="assets/${file}" alt="${alt}" loading="lazy"></a></div><figcaption>${caption}（図を押すと、原寸で開きます）</figcaption></figure>`;
 
@@ -91,14 +91,14 @@ const TECH_OVERVIEW = tech('全体の構成', 'AWS の部品', `
 ${fig('architecture.svg', '構成の全体図。入口、MicroVM の中の構成、通信の出口、記録の置き場所を示す', '構成の全体図。アイコンは AWS Architecture Icons（2026 年 7 月版）')}
 <table><thead><tr><th>役割</th><th>使うもの</th></tr></thead><tbody>
 <tr><td>入口</td><td>CloudFront、CloudFront Functions、KeyValueStore</td></tr>
-<tr><td>ログイン</td><td>Amazon Cognito（ユーザープール、ID プール）</td></tr>
+<tr><td>ログイン</td><td>Amazon Cognito（ユーザープール）</td></tr>
 <tr><td>起動と更新</td><td>SQS FIFO、Lambda、EventBridge Scheduler</td></tr>
 <tr><td>作業環境</td><td>Lambda MicroVMs、VS Code（<code>code serve-web</code>）</td></tr>
 <tr><td>AI の隔離</td><td>Strands Box（プレビュー版）</td></tr>
 <tr><td>推論</td><td>Amazon Bedrock（Claude Haiku 4.5。日本国内で推論）</td></tr>
 <tr><td>出口</td><td>VPC_EGRESS コネクタ（公開 IP 1 つ）、Route 53 Resolver DNS Firewall</td></tr>
 <tr><td>作業ディレクトリ</td><td>Amazon EFS（利用者ごとのアクセスポイント）</td></tr>
-<tr><td>鍵の保管</td><td>Parameter Store、AWS KMS（専用の鍵 1 つ）</td></tr>
+<tr><td>GitHub との連携</td><td>GitHub App、Amazon Bedrock AgentCore Identity、Lambda（仲介）</td></tr>
 <tr><td>記録</td><td>CloudWatch Logs、CloudTrail</td></tr>
 </tbody></table>`);
 
@@ -128,13 +128,14 @@ ${fig('seq-egress.svg', 'AI の通信を判定する流れ。許可した要求�
 <h3>Box の外にも、もう 1 枚の壁を置く</h3>
 <p>MicroVM の通信は VPC を通し、Route 53 Resolver DNS Firewall で、許可したドメインしか名前解決できないようにします。セキュリティグループで、出口のポートも 443（HTTPS）と 2049（EFS）に絞ります。人がターミナルで動かすコマンドや VS Code の拡張の通信も、名前解決を経るものはここで止まります。</p>`);
 
-const TECH_SECRET = tech('鍵は、AI にも管理者にも見えない', 'Cognito の ID プールと KMS', `
-<p>Claude の推論は Amazon Bedrock で行い、作業環境の実行ロールで署名します。このため、Claude の鍵はありません。開発者が登録する鍵は GitHub の PAT だけで、本人専用の Parameter Store に暗号化して置きます。</p>
-${fig('seq-secret.svg', '秘密の格納と復号の流れ。画面の Lambda は本人の ID トークンを ID プールで資格情報に換えて書き、作業環境は本人の実行ロールで復号して読む', '鍵の格納と復号の流れ')}
+const TECH_SECRET = tech('鍵は、AI にも他の人にも見えない', 'GitHub App と AgentCore Identity', `
+<p>Claude の推論は Amazon Bedrock で行い、作業環境の実行ロールで署名します。このため、Claude の鍵はありません。GitHub は、設定の画面の「GitHub と連携する」を押して、GitHub で許可するだけです。開発者が鍵を発行したり、貼り付けたりすることはありません。</p>
+${fig('seq-github-link.svg', 'GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の実行ロールの本人の分だけを返す', 'GitHub との連携と、トークンの取り出しの流れ')}
 <ul>
-<li><b>書けるのは本人のパスだけ:</b> ID プールが利用者名を資格情報のタグに写し、IAM が書き込みを <code>/gekko16/users/\${aws:PrincipalTag/username}/</code> の下に限ります。画面の Lambda 自身には書く権限がありません。</li>
-<li><b>復号できるのは本人の環境だけ:</b> 専用の KMS の鍵のポリシーで、復号を本人の実行ロールに限ります。AdministratorAccess のロールで読もうとすると、KMS が拒否しました。</li>
-<li><b>管理者の抜け道は記録に残る:</b> 管理者が読むには鍵のポリシーの書き換えが要り、CloudTrail に <code>PutKeyPolicy</code> として残ります。</li>
+<li><b>短命で範囲が狭い:</b> GitHub App のトークンは 8 時間で切れ、AWS が自動で更新します。触れるのは、App を入れたリポジトリだけです。開発者は、GitHub の設定でいつでも取り消せます。</li>
+<li><b>本人の分しか渡らない:</b> トークンは AgentCore Identity に開発者ごとに置きます。作業環境は、仲介の Lambda から受け取ります。仲介は、呼び出し元の実行ロールで開発者を決めます。作業環境の権限では、AgentCore Identity を直接は呼べないことを確かめました。</li>
+<li><b>AI には偽の値:</b> Box の中の AI に見えるのは偽の値で、Box の外のゲートウェイが github.com への要求にだけ本物を付けます。</li>
+<li><b>管理者は例外:</b> AgentCore Identity の権限を持つ管理者は、トークンを取り出せる見込みです（未確認）。</li>
 </ul>`);
 
 const TECH_ISOLATION = tech('利用者どうしを分ける', '1 人 1 台と、利用者ごとの権限', `
@@ -144,13 +145,13 @@ const TECH_ISOLATION = tech('利用者どうしを分ける', '1 人 1 台と、
 <li><b>作業ディレクトリを分ける:</b> EFS に利用者ごとのアクセスポイントを作り、IAM 認可と TLS を必須にします。</li>
 <li><b>AWS の権限を配らない:</b> 開発者は Cognito の利用者としてログインし、IAM の利用者もロールも持ちません。</li>
 </ul>
-<p>2 人で同時に使い、次を確かめました。一方から他方のファイルは見えません。他人のログイン情報を流用したり、要求を書き換えたりしても、他人の環境には接続できません。他人の鍵の復号、記録の読み取り、作業ディレクトリのマウントは、どれも拒否されました。</p>`);
+<p>2 人で同時に使い、次を確かめました。一方から他方のファイルは見えません。他人のログイン情報を流用したり、要求を書き換えたりしても、他人の環境には接続できません。他人の鍵の取り出し、記録の読み取り、作業ディレクトリのマウントは、どれも拒否されました。</p>`);
 
 const TECH_LOGS = tech('誰が何をしたかを辿る', '4 つの記録', `
 <p>実行ロールを利用者ごとに分け、記録に利用者名を入れます。</p>
 <table><thead><tr><th>記録</th><th>分かること</th><th>利用者の辿り方</th></tr></thead><tbody>
 <tr><td>Strands Box の判定記録</td><td>AI の通信と操作の許可・拒否、当たったルール</td><td>利用者ごとのログストリーム</td></tr>
-<tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動、鍵の登録と復号</td><td>SourceIdentity、ロール名、タグ</td></tr>
+<tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動</td><td>SourceIdentity、ロール名、タグ</td></tr>
 <tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（設定はこれから）</td><td>利用者ごとの実行ロール</td></tr>
 <tr><td>DNS Firewall のログ</td><td>名前解決と、止めたドメイン</td><td>辿れない（出口を共有するため）</td></tr>
 </tbody></table>
@@ -210,7 +211,7 @@ ${GUARD}
 <li>ブラウザだけで、2 人が別々の作業環境を使え、互いの資源にアクセスできない。</li>
 <li>チャット欄とターミナルの Claude Code が、ログインの画面なしで応答する。</li>
 <li>AI の許可していない通信、コマンド、プロジェクトの外への書き込みが止まり、記録に残る。</li>
-<li>GitHub の鍵は、AI から見えない。保管した鍵は、管理者も復号できない。</li>
+<li>GitHub とはボタン 1 つで連携でき、Box の中の AI から push できた。他人の環境の権限では、トークンを取り出せない。</li>
 <li>止めた操作と作業環境の起動は、誰の操作かが分かる形で記録に残る。</li>
 <li>作業ディレクトリは、作業環境を作り直しても残る。</li>
 </ul>
@@ -222,7 +223,7 @@ ${GUARD}
 <div class="trial">
 <div><b>確かめること</b><span>実際の作業でも、AI の危ない操作が止まり、記録から誰の操作かを辿れること。</span></div>
 <div><b>育てること</b><span>許可リストを、プロジェクトに合わせて整えます。最初は止めずに記録だけをとり、誤って止める宛先を減らしてから、止める設定に切り替えます。</span></div>
-<div><b>測ること</b><span>使った量に応じた費用です。置いておくだけなら、月に数ドル（出口の IP アドレスと KMS の鍵）で済みます。</span></div>
+<div><b>測ること</b><span>使った量に応じた費用です。置いておくだけなら、月に数ドル（出口の IP アドレスと、GitHub App の秘密の置き場所）で済みます。</span></div>
 </div>
 <p>用意するのは、参加する開発者と、使うリポジトリです。Claude は会社の AWS アカウントの Bedrock で動くので、別の契約は要りません。</p></section>
 
