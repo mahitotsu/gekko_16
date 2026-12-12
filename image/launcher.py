@@ -6,6 +6,7 @@
   - run: runHookPayload の利用者名、ファイルシステム、アクセスポイントを受け取り、
     /etc/gekko16/session.json に書き、EFS を /workspace にマウントする。
   - resume: マウントが生きているかを確かめ、切れていればマウントし直す。
+- Docker のデーモン（dockerd）を root で起動し、落ちたら起動し直す。dev は docker グループで使う（実験 9）。
 - 任意のコマンドを実行する口は開けない。payload の値は、正規表現で確かめたものだけを使う。
 """
 
@@ -29,7 +30,11 @@ FS_ID = re.compile(r"^fs-[0-9a-f]{8,40}$")
 AP_ID = re.compile(r"^fsap-[0-9a-f]{8,40}$")
 REGION = re.compile(r"^[a-z]{2}-[a-z]+-[0-9]$")
 
-STATE = {"serve_web": None, "mount": "none", "session": None}
+DOCKERD_LOG = "/var/log/dockerd.log"
+# ブリッジや iptables が使えないカーネルのときの代替。Compose は network_mode: host が要る
+DOCKERD_FALLBACK = ["--iptables=false", "--ip6tables=false", "--bridge=none"]
+
+STATE = {"serve_web": None, "mount": "none", "session": None, "dockerd": None}
 LOCK = threading.Lock()
 
 
@@ -84,6 +89,31 @@ def keep_serve_web():
             STATE["serve_web"] = p.pid
         code = p.wait()
         log(f"serve-web exited with {code}; restarting in 2s")
+        time.sleep(2)
+
+
+def keep_dockerd():
+    """dockerd を起動し、落ちたら起動し直す。10 秒以内に落ちたら、代替の引数に切り替える。"""
+    fallback = False
+    while True:
+        cmd = ["/usr/bin/dockerd"] + (DOCKERD_FALLBACK if fallback else [])
+        log(f"starting dockerd fallback={fallback}")
+        started = time.time()
+        with open(DOCKERD_LOG, "ab") as out:
+            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+            with LOCK:
+                STATE["dockerd"] = {"pid": p.pid, "fallback": fallback}
+            code = p.wait()
+        ran = time.time() - started
+        try:
+            with open(DOCKERD_LOG, "rb") as f:
+                f.seek(max(0, os.path.getsize(DOCKERD_LOG) - 1500))
+                tail = f.read().decode(errors="replace")
+        except OSError:
+            tail = ""
+        log(f"dockerd exited with {code} after {ran:.1f}s; tail: {tail}")
+        if ran < 10 and not fallback:
+            fallback = True
         time.sleep(2)
 
 
@@ -223,5 +253,6 @@ if __name__ == "__main__":
     # Lambda が渡す PATH には /usr/sbin がない（runuser と mount の補助が見つからない）
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     threading.Thread(target=keep_serve_web, daemon=True).start()
+    threading.Thread(target=keep_dockerd, daemon=True).start()
     log("hooks on 9000")
     ThreadingHTTPServer(("0.0.0.0", 9000), Hooks).serve_forever()

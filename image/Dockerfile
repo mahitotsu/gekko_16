@@ -11,6 +11,17 @@ RUN dnf install -y python3 tar gzip util-linux shadow-utils findutils procps-ng 
 
 COPY versions.env /opt/gekko16/versions.env
 
+# Docker Engine と Compose（実験 9）。人が作業環境の端末で使う。デーモンはランチャーが root で起動する。
+# イメージの取得は、ECR の資格情報の補助（ecr-login）で、実行ロールの資格情報を使う
+RUN dnf install -y docker amazon-ecr-credential-helper iptables-nft \
+    && dnf clean all \
+    && . /opt/gekko16/versions.env \
+    && mkdir -p /usr/libexec/docker/cli-plugins \
+    && curl -fsSL --retry 3 -o /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_COMPOSE_URL" \
+    && echo "$DOCKER_COMPOSE_SHA256  /usr/libexec/docker/cli-plugins/docker-compose" | sha256sum -c - \
+    && chmod 0755 /usr/libexec/docker/cli-plugins/docker-compose \
+    && docker --version && docker compose version
+
 # Box CLI（box、Box Core の 2 つの補助、resources）
 RUN . /opt/gekko16/versions.env \
     && curl -fsSL --retry 3 -o /tmp/box-cli.tar.gz "$BOX_CLI_URL" \
@@ -40,8 +51,10 @@ RUN . /opt/gekko16/versions.env \
 
 # 利用者。EFS のアクセスポイントの uid と gid に合わせる。HOME はローカルに置く（EFS に置かない）
 RUN useradd -m -u 1000 dev \
-    && mkdir -p /workspace /etc/gekko16 \
-    && chown dev:dev /workspace
+    && usermod -aG docker dev \
+    && mkdir -p /workspace /etc/gekko16 /home/dev/.docker \
+    && echo '{"credsStore": "ecr-login"}' > /home/dev/.docker/config.json \
+    && chown -R dev:dev /workspace /home/dev/.docker
 
 COPY box/ /opt/gekko16/box/
 COPY bin/box-claude /opt/gekko16/bin/box-claude

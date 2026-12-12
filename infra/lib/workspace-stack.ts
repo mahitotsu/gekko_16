@@ -4,6 +4,7 @@ import {
   Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
   aws_cloudtrail as cloudtrail,
   aws_ec2 as ec2,
+  aws_ecr as ecr,
   aws_efs as efs,
   aws_iam as iam,
   aws_kms as kms,
@@ -103,6 +104,24 @@ export class WorkspaceStack extends Stack {
       resources: [microvmLogs.logGroupArn, `${microvmLogs.logGroupArn}:*`],
     });
 
+    // ---- コンテナのイメージは、ECR のプルスルーキャッシュ（上流は ECR Public）から取る（実験 9）。
+    //      ECR は *.amazonaws.com にあるので、DNS Firewall に宛先を足さずに済む
+    const ecrPublicPrefix = 'ecr-public';
+    new ecr.CfnPullThroughCacheRule(this, 'EcrPublicCache', {
+      ecrRepositoryPrefix: ecrPublicPrefix, upstreamRegistry: 'ecr-public', upstreamRegistryUrl: 'public.ecr.aws',
+    });
+    const ecrPullStatements = [
+      new iam.PolicyStatement({ actions: ['ecr:GetAuthorizationToken'], resources: ['*'] }),
+      new iam.PolicyStatement({
+        actions: [
+          'ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability',
+          // プルスルーキャッシュの初回の取得で、リポジトリを作って上流から取り込む
+          'ecr:BatchImportUpstreamImage', 'ecr:CreateRepository',
+        ],
+        resources: [`arn:${Aws.PARTITION}:ecr:${Aws.REGION}:${Aws.ACCOUNT_ID}:repository/${ecrPublicPrefix}/*`],
+      }),
+    ];
+
     const execRoles = new Map<string, iam.Role>();
     for (const user of props.users) {
       const role = new iam.Role(this, `ExecRole-${user}`, {
@@ -111,6 +130,7 @@ export class WorkspaceStack extends Stack {
         description: `gekko16 MicroVM execution role for ${user}`,
       });
       role.addToPolicy(logsStatement);
+      ecrPullStatements.forEach((s) => role.addToPolicy(s));
       const boxStream = new logs.LogStream(this, `BoxStream-${user}`, {
         logGroup: boxLogs, logStreamName: user, removalPolicy: RemovalPolicy.DESTROY,
       });

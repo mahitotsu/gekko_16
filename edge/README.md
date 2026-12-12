@@ -39,6 +39,17 @@ PAT を格納しなければ、Box の中から `github.com` には届かない�
 
 開発中のアプリのサーバーは、ターミナルで動かせる。ただし、画面は手元のブラウザで見られない。Claude Code からも、開発中のサーバーには届かない。
 
+### コンテナを使う
+ターミナルで、`docker` と `docker compose` を使える。イメージは、Docker Hub からではなく、ECR から取る。Docker の公式イメージは、名前の前に ECR のリポジトリの接頭辞を付けて指定する。
+
+```bash
+ACC=$(aws sts get-caller-identity --region ap-northeast-1 --query Account --output text)
+R=$ACC.dkr.ecr.ap-northeast-1.amazonaws.com/ecr-public/docker/library
+docker run --rm -p 8080:80 $R/nginx:alpine
+```
+
+`compose.yaml` でも、`image:` を同じ形で書く。コンテナからも、許可した宛先のほかには名前を引けない。Claude Code は `docker` を使えない。
+
 拡張の画面に Update のボタンは出ない。作業環境から Marketplace には届かないので、拡張は管理者がイメージで更新する。
 
 ### 止める・ログアウトする
