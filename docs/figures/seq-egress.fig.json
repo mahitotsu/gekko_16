@@ -1,0 +1,24 @@
+{
+  "kind": "sequence",
+  "title": "AI の通信を 1 件ずつ判定する流れ",
+  "desc": "Box の中の Claude Code が外へ送る要求は、すべて Box のゲートウェイを通る。ゲートウェイは宛先とポリシーに照らして 1 件ずつ判定する。許可した要求には、Box の外にある本物の認証情報を付けて送る。許可していない宛先への要求は、既定の拒否で止める。判定は、どちらも利用者のログストリームに記録する。",
+  "participants": [
+    { "id": "cc", "name": "Claude Code", "sub": "Box の中" },
+    { "id": "gw", "name": "Box のゲートウェイ", "sub": "Box の外", "cls": "k1" },
+    { "id": "ok", "name": "許可した宛先", "sub": "GitHub など" },
+    { "id": "log", "name": "CloudWatch Logs", "sub": "本人のストリーム" }
+  ],
+  "items": [
+    { "from": "cc", "to": "gw", "label": "push する（偽の PAT）" },
+    { "note": { "over": ["gw"], "text": "宛先とポリシーで判定: 許可" } },
+    { "from": "gw", "to": "ok", "label": "本物の PAT に差し替えて送る" },
+    { "from": "ok", "to": "gw", "label": "応答", "type": "return" },
+    { "from": "gw", "to": "cc", "label": "応答", "type": "return" },
+    { "from": "gw", "to": "log", "label": "判定を記録（許可）" },
+    { "from": "cc", "to": "gw", "label": "許可していない宛先へ送る" },
+    { "note": { "over": ["gw"], "text": "既定で拒否。外へは出ない" } },
+    { "from": "gw", "to": "cc", "label": "拒否", "type": "return" },
+    { "from": "gw", "to": "log", "label": "判定を記録（拒否と当たったルール）" }
+  ],
+  "note": "実線は呼び出し、破線は戻り。Box の外の通信は、DNS Firewall が許可したドメインだけに絞る。"
+}

@@ -5,9 +5,11 @@ import { WorkspaceStack } from '../lib/workspace-stack.ts';
 import { EdgeStack } from '../lib/edge-stack.ts';
 
 const app = new App();
-const raw = String(app.node.tryGetContext('users') ?? '');
-const users = raw.split(',').map((u) => u.trim()).filter((u) => u.length > 0);
-for (const u of users) {
+const names = (key: string) => String(app.node.tryGetContext(key) ?? '').split(',').map((u) => u.trim()).filter((u) => u.length > 0);
+const users = names('users');
+// 閲覧だけの利用者（作業環境を持たない）。-c viewers=<名前>[,<名前>...]。省略できる
+const viewers = names('viewers');
+for (const u of [...users, ...viewers]) {
   if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(u)) {
     throw new Error(`利用者名 "${u}" は、英小文字・数字・ハイフンの 32 文字以内にする`);
   }
@@ -28,6 +30,7 @@ new EdgeStack(app, 'Gekko16Edge', {
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'ap-northeast-1' },
   description: 'gekko16 entrance (experiment 6): CloudFront, Cognito, and the MicroVM launcher',
   users,
+  viewers,
   imageArn: workspace.imageArn,
   connectorArn: workspace.connectorArn,
   executionRoleArns: workspace.executionRoleArns,

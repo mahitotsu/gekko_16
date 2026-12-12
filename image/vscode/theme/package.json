@@ -1,0 +1,15 @@
+{
+  "name": "theme",
+  "publisher": "gekko16",
+  "displayName": "gekko_16 Theme",
+  "description": "gekko_16 の入口の画面とそろえた配色。昼はクリーム色、夜は紺色",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Themes"],
+  "contributes": {
+    "themes": [
+      { "id": "gekko_16 Light", "label": "gekko_16 Light", "uiTheme": "vs", "path": "./themes/gekko16-light.json" },
+      { "id": "gekko_16 Night", "label": "gekko_16 Night", "uiTheme": "vs-dark", "path": "./themes/gekko16-night.json" }
+    ]
+  }
+}

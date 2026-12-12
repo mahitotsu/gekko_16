@@ -1,10 +1,10 @@
 // CloudFront Functions（viewer request）: 署名付きのセッションのクッキーで利用者を決め、本人の MicroVM へ中継する。
-//   クッキーがない・不正・期限切れ → /_gekko16/login へ 302（MicroVM には届かない）
+// この関数は /code/*（VS Code）にだけ付く。/ と /about/ と /_gekko16/* は画面の Lambda に行く。
+//   クッキーがない・不正・期限切れ → /_gekko16/login?next=code へ 302（MicroVM には届かない）
 //   正しいが、本人の行き先が KVS にない → /_gekko16/start へ 302（起動待ちの画面）
 //   正しく、行き先がある → 行き先を本人の MicroVM のエンドポイントに差し替え、入口のトークンを付ける
 //   （行き先の MicroVM が終わっていて 5xx になったときは、CloudFront のカスタムエラー応答が起動待ちの画面へ送る）
 // クッキーは「利用者名.期限（UNIX 秒）.署名」。署名は HMAC-SHA256、鍵は KVS の hmac（edge/setup-key.mjs が書く）。
-// /_gekko16/* は別のビヘイビア（Lambda）に行くので、この関数は通らない。
 import cf from 'cloudfront';
 import crypto from 'crypto';
 
@@ -36,7 +36,7 @@ async function sessionUser(req) {
 async function handler(event) {
   const req = event.request;
   const user = await sessionUser(req);
-  if (!user) return redirect('/_gekko16/login');
+  if (!user) return redirect('/_gekko16/login?next=code');
 
   let target, token;
   try {

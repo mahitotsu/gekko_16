@@ -63,11 +63,11 @@ MicroVM の URL へ届くには、IAM で発行する認証トークンが要る
 
 そこで、CloudFront を入口に置き、ヘッダーを付ける役を CloudFront Functions に持たせる。開発者の PC には何も入れない。実験 6 で、2 人がブラウザだけで別々の作業環境を使えた（[実験の記録](findings.md)）。
 
-![入口の仕組み。CloudFront が、画面の Lambda と CloudFront Functions に要求を分け、ワーカーが MicroVM の起動とトークンの発行を受け持つ](figures/entry.svg)
+![入口の仕組み。CloudFront が、画面の Lambda、CloudFront Functions、S3 に要求を分け、ワーカーが MicroVM の起動とトークンの発行を受け持つ](figures/entry.svg)
 
 1. **利用者を決める:** 関数は、署名付きのクッキー（利用者名、期限、HMAC）だけで利用者を決める。URL や本文の値は使わない。クッキーがないか、署名が合わなければ、ログインの画面へ送る。どちらの場合も、要求は MicroVM に届かない。
 2. **行き先を取り出す:** 関数は、CloudFront の KeyValueStore（KVS）から、本人の MicroVM のエンドポイントと入口のトークンを取り出す。要求の行き先を本人の MicroVM に差し替え、トークンのヘッダーを付けて中継する。利用者が送った同じ名前のヘッダーは捨てる。
-3. **ログインする:** `/_gekko16/*` は、Lambda の関数 URL に送る。Lambda は、Amazon Cognito のログイン（認可コードと PKCE）を済ませ、クッキーを発行する。クッキーの期限は、MicroVM の最長と同じ 8 時間にする。
+3. **ログインする:** CloudFront は、`/code/*`（VS Code）だけを関数に通して MicroVM へ中継する。トップページの `/` と `/_gekko16/*` は、画面の Lambda の関数 URL に送る。紹介ページの `/about/*` は、別の関数で同じクッキーを確かめてから、S3 の静的なページを返す。VS Code は serve-web の `--server-base-path` で `/code/` に置く。Lambda は、Amazon Cognito のログイン（認可コードと PKCE）を済ませ、クッキーを発行する。クッキーの期限は、MicroVM の最長と同じ 8 時間にする。
 4. **起動する:** KVS に行き先がなければ、起動待ちの画面を出す。画面の Lambda は、SQS FIFO に起動の指示を入れるだけである。ワーカーの Lambda が、MicroVM を起動または再開し、入口のトークンを発行して KVS に書く。同じ利用者の指示は順に処理されるので、タブを 2 つ開いても 1 台しか起動しない。タブを閉じても、起動は最後まで進む。
 5. **更新する:** 入口のトークンは最長 60 分なので、ワーカーが 45 分ごとに発行し直す。EventBridge Scheduler の 1 回だけの予約で、次の更新を入れる。期限が切れても、つながっている WebSocket は切れない。
 6. **片付ける:** MicroVM の状態の変化は、EventBridge に通知されない。そこで、ワーカーが予約のたびに状態を問い合わせ、一時停止か終了していれば、KVS の行を消して予約をやめる。動いている MicroVM がなければ、予約も書き込みも起きない。
@@ -141,6 +141,10 @@ Box は、エージェントを Linux の名前空間と seccomp で囲む。外
 | メタデータ | IMDS（169.254.169.254）への通信を `forbid` で禁じる |
 | 移行 | 試行中は `log_only` で判定だけを記録し、誤検知を減らしてから `enforce` に切り替える |
 | そろえ方 | プロファイルと pack（Box の設定とポリシーをまとめた部品）を Git で管理し、MicroVM のイメージに焼き込む |
+
+許可と拒否の流れは、次の図のとおりである。
+
+![AI の通信を 1 件ずつ判定する流れ。許可した要求には、ゲートウェイが本物の認証情報を付けて送り、許可していない要求は止める。判定はどちらも記録する](figures/seq-egress.svg)
 
 IMDS を禁じるのは、MicroVM の実行ロールの一時的な資格情報が、IMDSv2 で MicroVM の中に見えるからである（[実験の記録](findings.md)）。Box の外のゲートウェイはこの資格情報で Bedrock に署名し、Box の中のエージェントからは IMDS を塞ぐ。gekko_15（社内の過去の試作。AgentCore Runtime と Box でエージェントを動かした）でも、同じ形（`aws-metadata-block.dw`）で塞いだ。
 

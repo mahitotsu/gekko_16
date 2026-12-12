@@ -4,11 +4,12 @@
 //   - MicroVM が 5xx を返したら、カスタムエラー応答で /_gekko16/unavailable を返し、起動待ちの画面へ送る
 //   - 起動とトークンの更新は、SQS（FIFO、グループ = 利用者名）とワーカーの Lambda が行う。更新は Scheduler の 1 回だけの予約
 // 署名の鍵は、デプロイの後に edge/setup-key.mjs で作る（SSM の SecureString は CloudFormation で作れないため）。
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-  Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
+  Aws, CfnOutput, CustomResource, Duration, RemovalPolicy, Stack, Tags, custom_resources as cr,
   aws_cloudfront as cloudfront, aws_cloudfront_origins as origins, aws_cognito as cognito, aws_iam as iam,
-  aws_lambda as lambda, aws_lambda_event_sources as sources, aws_logs as logs, aws_s3 as s3,
+  aws_lambda as lambda, aws_lambda_event_sources as sources, aws_logs as logs, aws_s3 as s3, aws_s3_deployment as s3deploy,
   aws_scheduler as scheduler, aws_sqs as sqs, aws_ssm as ssm,
 } from 'aws-cdk-lib';
 import type { StackProps } from 'aws-cdk-lib';
@@ -16,6 +17,8 @@ import type { Construct } from 'constructs';
 
 export interface EdgeStackProps extends StackProps {
   readonly users: string[];
+  // 閲覧だけの利用者。ログインして案内と紹介ページを見られるが、作業環境は割り当てない
+  readonly viewers?: string[];
   readonly imageArn: string;
   readonly connectorArn: string;
   readonly executionRoleArns: string[];
@@ -29,6 +32,33 @@ const ROOT = path.join(import.meta.dirname, '..', '..', 'edge');
 const SCHEDULE_GROUP = 'gekko16-edge';
 const CONFIG_PARAMETER = '/gekko16/edge/config';
 const SESSION_KEY_PARAMETER = '/gekko16/edge/session-key';
+
+// ログインの画面（Cognito の classic hosted UI）の見た目。使えるクラスと属性は Cognito が決めている。CSS は 3 KB まで
+const LOGIN_CSS = [
+  '.background-customizable{background-color:#FBF7EE}',
+  '.banner-customizable{padding:16px 0 8px 0;background-color:#EEF5E6}',
+  '.logo-customizable{max-width:80%;max-height:100%}',
+  '.label-customizable{font-weight:400;color:#2F3A2E}',
+  '.textDescription-customizable{padding-top:10px;padding-bottom:10px;display:block;font-size:15px;color:#2F3A2E}',
+  '.inputField-customizable{width:100%;height:42px;color:#2F3A2E;background-color:#FFFDF8;border:1px solid #D9D2C2}',
+  '.inputField-customizable:focus{border-color:#3F6E3A;outline:0}',
+  '.submitButton-customizable{font-size:15px;font-weight:bold;margin:16px 0 0 0;width:100%;height:44px;color:#FFFFFF;background-color:#3F6E3A}',
+  '.submitButton-customizable:hover{color:#FFFFFF;background-color:#2C5228}',
+  '.errorMessage-customizable{margin:8px 0 8px 0;padding:8px;font-size:14px;width:100%;background:#FBE9E5;border:1px solid #E7B8AE;color:#7A2E22;box-sizing:border-box}',
+].join('');
+
+// ロゴと CSS を SetUICustomization で設定する。CloudFormation の型は CSS しか持たず、ロゴ（バイナリ）は API でしか渡せない。
+// ロゴと CSS は 1 回の呼び出しで一緒に設定する決まり（片方だけ送ると、もう片方は消える）
+const BRANDING_HANDLER = `
+const { CognitoIdentityProviderClient, SetUICustomizationCommand } = require('@aws-sdk/client-cognito-identity-provider');
+const client = new CognitoIdentityProviderClient({});
+exports.handler = async (event) => {
+  const p = event.ResourceProperties;
+  if (event.RequestType !== 'Delete') {
+    await client.send(new SetUICustomizationCommand({ UserPoolId: p.UserPoolId, CSS: p.Css, ImageFile: Buffer.from(p.Logo, 'base64') }));
+  }
+  return { PhysicalResourceId: 'gekko16-login-branding-' + p.UserPoolId };
+};`;
 
 export class EdgeStack extends Stack {
   constructor(scope: Construct, id: string, props: EdgeStackProps) {
@@ -150,25 +180,64 @@ export class EdgeStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
+    // ---- 紹介ページなど、静的なページ（edge/site/public）。S3 は CloudFront からだけ読める。
+    //      ログインの確かめは、/about/* に付ける CloudFront の関数が行う
+    const siteBucket = new s3.Bucket(this, 'Site', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      removalPolicy: RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+    const siteAuth = new cloudfront.Function(this, 'SiteAuth', {
+      functionName: 'gekko16-site-auth',
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      code: cloudfront.FunctionCode.fromFile({ filePath: path.join(ROOT, 'site-auth.js') }),
+      keyValueStore: kvs,
+    });
+    // 画面の Lambda のページと同じ方針の CSP。同じサイトの画像と動画（デモの録画など）だけを許す
+    const siteHeaders = new cloudfront.ResponseHeadersPolicy(this, 'SiteHeaders', {
+      responseHeadersPolicyName: 'gekko16-site',
+      securityHeadersBehavior: {
+        contentSecurityPolicy: {
+          contentSecurityPolicy: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; form-action 'self'",
+          override: true,
+        },
+        contentTypeOptions: { override: true },
+        referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.SAME_ORIGIN, override: true },
+      },
+    });
+
+    // 振り分け: /code/* は VS Code（本人の MicroVM）、/about/* は S3 の静的なページ。それ以外（案内 /、/_gekko16/*）は画面の Lambda
+    const webOrigin = origins.FunctionUrlOrigin.withOriginAccessControl(webUrl);
+    const toWeb = {
+      origin: webOrigin,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+    };
     const dist = new cloudfront.Distribution(this, 'Distribution', {
       comment: 'gekko16 entrance',
-      defaultBehavior: {
-        origin: new origins.HttpOrigin('lambda-microvm.ap-northeast-1.on.aws', {
-          protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
-        }),
-        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-        functionAssociations: [{ function: viewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
-      },
+      defaultBehavior: toWeb,
       additionalBehaviors: {
-        '/_gekko16/*': {
-          origin: origins.FunctionUrlOrigin.withOriginAccessControl(webUrl),
-          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+        '/code/*': {
+          origin: new origins.HttpOrigin('lambda-microvm.ap-northeast-1.on.aws', {
+            protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
+          }),
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
           cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          functionAssociations: [{ function: viewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
+        },
+        '/_gekko16/*': { ...toWeb, viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY },
+        '/about/*': {
+          origin: origins.S3BucketOrigin.withOriginAccessControl(siteBucket),
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+          responseHeadersPolicy: siteHeaders,
+          functionAssociations: [{ function: siteAuth, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
         },
       },
       // MicroVM が予定外に終わると、KVS の行き先は次の更新（最長 45 分後）まで古いまま残り、中継が 5xx になる。
@@ -182,6 +251,13 @@ export class EdgeStack extends Stack {
       enableLogging: true,
       logBucket,
       logFilePrefix: 'cloudfront/',
+    });
+
+    new s3deploy.BucketDeployment(this, 'SiteFiles', {
+      sources: [s3deploy.Source.asset(path.join(ROOT, 'site', 'public'))],
+      destinationBucket: siteBucket,
+      distribution: dist,
+      distributionPaths: ['/about/*'],
     });
 
     // ---- Cognito（自己登録なし。利用者のパスワードは、利用者が自分で設定する）
@@ -252,7 +328,29 @@ export class EdgeStack extends Stack {
       roles: { authenticated: secretsWriter.roleArn },
     });
 
-    for (const user of props.users) {
+    // ---- ログインの画面に、ヤモリのロゴと配色を載せる（ロゴは edge/branding/logo.png）
+    const brandingFn = new lambda.Function(this, 'LoginBranding', {
+      runtime: lambda.Runtime.NODEJS_24_X,
+      architecture: lambda.Architecture.ARM_64,
+      handler: 'index.handler',
+      code: lambda.Code.fromInline(BRANDING_HANDLER),
+      timeout: Duration.seconds(30),
+      logGroup: new logs.LogGroup(this, 'LoginBrandingLogs', {
+        retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+      }),
+    });
+    brandingFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['cognito-idp:SetUICustomization'], resources: [pool.userPoolArn] }));
+    const branding = new CustomResource(this, 'LoginBrandingApplied', {
+      serviceToken: new cr.Provider(this, 'LoginBrandingProvider', { onEventHandler: brandingFn }).serviceToken,
+      properties: {
+        UserPoolId: pool.userPoolId,
+        Css: LOGIN_CSS,
+        Logo: fs.readFileSync(path.join(ROOT, 'branding', 'logo.png')).toString('base64'),
+      },
+    });
+    branding.node.addDependency(domain);
+
+    for (const user of [...props.users, ...(props.viewers ?? [])]) {
       new cognito.CfnUserPoolUser(this, `User-${user}`, {
         userPoolId: pool.userPoolId, username: user, messageAction: 'SUPPRESS',
       });
@@ -268,6 +366,7 @@ export class EdgeStack extends Stack {
         clientId: client.userPoolClientId,
         userPoolId: pool.userPoolId,
         users: props.users,
+        viewers: props.viewers ?? [],
         kvsArn: kvs.keyValueStoreArn,
         queueUrl: queue.queueUrl,
         queueArn: queue.queueArn,

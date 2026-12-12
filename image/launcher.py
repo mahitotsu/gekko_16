@@ -1,6 +1,6 @@
 """作業環境のランチャー。root で動く。
 
-- 起動したらすぐ、利用者 dev として `code serve-web` を 8000 番で起動する。ビルドの ready のフックは、
+- 起動したらすぐ、利用者 dev として `code serve-web` を 8000 番の `/code/` で起動する（`/` は入口の案内ページが使う）。ビルドの ready のフックは、
   serve-web が応答するまで待つ。スナップショットには、動いている serve-web が入る。
 - 9000 番で、Lambda MicroVMs のライフサイクルのフックを受ける。
   - run: runHookPayload の利用者名、ファイルシステム、アクセスポイントを受け取り、
@@ -38,6 +38,10 @@ STATE = {"serve_web": None, "mount": "none", "session": None, "dockerd": None}
 LOCK = threading.Lock()
 
 
+# VS Code を置くパス。入口の CloudFront は /code/* だけを MicroVM へ中継する
+BASE_PATH = "/code"
+
+
 def log(*args):
     print("launcher:", *args, flush=True)
 
@@ -58,7 +62,7 @@ def serve_web_cmd():
     return [
         "/usr/sbin/runuser", "-u", "dev", "--",
         "/opt/vscode/code", "serve-web",
-        "--host", "0.0.0.0", "--port", "8000",
+        "--host", "0.0.0.0", "--port", "8000", "--server-base-path", BASE_PATH,
         "--without-connection-token", "--accept-server-license-terms", "--disable-telemetry",
         "--server-data-dir", f"{DEV_HOME}/.vscode-server",
         "--default-folder", WORKSPACE,
@@ -121,7 +125,7 @@ def serve_web_ready(timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8000/", timeout=3) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:8000{BASE_PATH}/", timeout=3) as r:
                 if r.status == 200:
                     return True
         except Exception:

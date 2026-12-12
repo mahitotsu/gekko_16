@@ -6,5 +6,14 @@
   "extensions.autoUpdate": "off",
   "extensions.autoCheckUpdates": false,
   "workbench.enableExperiments": false,
-  "terminal.integrated.copyOnSelection": true
+  "terminal.integrated.copyOnSelection": true,
+  "workbench.colorTheme": "gekko_16 Light",
+  "window.autoDetectColorScheme": true,
+  "workbench.preferredLightColorTheme": "gekko_16 Light",
+  "workbench.preferredDarkColorTheme": "gekko_16 Night",
+  "editor.lineHeight": 1.6,
+  "editor.cursorBlinking": "smooth",
+  "editor.cursorSmoothCaretAnimation": "on",
+  "editor.smoothScrolling": true,
+  "workbench.list.smoothScrolling": true
 }

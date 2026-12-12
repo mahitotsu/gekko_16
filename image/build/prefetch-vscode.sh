@@ -39,6 +39,12 @@ echo "server: $server"
 as_dev "$server" --server-data-dir "$SERVER_DATA" --extensions-dir "$SERVER_DATA/extensions" \
   --install-extension /opt/gekko16/vsix/claude-code.vsix
 ls "$SERVER_DATA/extensions" | grep -q "^anthropic.claude-code-$CLAUDE_CODE_VERSION"
+# 入口の画面とそろえたテーマ（自作）。VSIX に固めてから入れる
+python3 -I /opt/gekko16/build/pack-vsix.py /opt/gekko16/vscode/theme /tmp/gekko16-theme.vsix
+as_dev "$server" --server-data-dir "$SERVER_DATA" --extensions-dir "$SERVER_DATA/extensions" \
+  --install-extension /tmp/gekko16-theme.vsix
+rm -f /tmp/gekko16-theme.vsix
+ls "$SERVER_DATA/extensions" | grep -q "^gekko16.theme-"
 
 # VS Code のサーバーの手直し。版を固定しているので、置き換える箇所は毎回同じ。数が合わなければビルドを止める
 root="${server%/bin/code-server}"

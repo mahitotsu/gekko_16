@@ -61,6 +61,8 @@ COPY bin/box-claude /opt/gekko16/bin/box-claude
 COPY launcher.py /opt/gekko16/launcher.py
 COPY build/prefetch-vscode.sh /opt/gekko16/build/prefetch-vscode.sh
 COPY vscode/machine-settings.json /opt/gekko16/vscode/machine-settings.json
+COPY vscode/theme /opt/gekko16/vscode/theme
+COPY build/pack-vsix.py /opt/gekko16/build/pack-vsix.py
 RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/build/prefetch-vscode.sh \
     && chmod -R go-w /opt/gekko16
 

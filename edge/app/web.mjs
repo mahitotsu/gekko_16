@@ -1,5 +1,7 @@
 // 画面の Lambda（CloudFront の /_gekko16/* から、OAC 付きの関数 URL で呼ばれる）。
-//   /_gekko16/login     … Cognito のマネージドログインへ送る（認可コードと PKCE）
+//   /                   … トップページ（ログインしていなくても開ける）。開発環境、鍵の登録、紹介ページへ
+//   /about              … /about/ へ送る。/about/* は S3 の紹介ページで、この Lambda は通らない
+//   /_gekko16/login     … Cognito のログインへ送る（認可コードと PKCE）。?next=settings|code|about で戻り先を決める
 //   /_gekko16/callback  … ID トークンを確かめ、セッションのクッキーを付ける
 //   /_gekko16/start     … 起動待ちの画面。SQS に「起動」を入れるだけで、自分では起動しない
 //   /_gekko16/status    … 起動待ちの画面が見る状態（読むだけ）
@@ -17,13 +19,15 @@ import { CognitoIdentityClient, GetIdCommand, GetCredentialsForIdentityCommand }
 import {
   SESSION_COOKIE, SESSION_SECONDS, config, readState, signSession, verifySession, signLogin, verifyLogin, log,
 } from './lib.mjs';
+import { CSP, escapeHtml, gecko, layout, notice } from './ui.mjs';
+import { landing } from './home.mjs';
 
 const LOGIN_COOKIE = 'gekko16a';
 // ID トークン。設定の画面で、本人の資格情報に換えるために使う。/_gekko16/ の下にだけ送られ、MicroVM には届かない
 const ID_COOKIE = 'gekko16i';
 const ID_SECONDS = 3600;
-// ログインの後に設定の画面へ戻すときの、state の印
-const BACK_TO_SETTINGS = '~s';
+// ログインの後の戻り先。state の末尾に印を付けて運ぶ（印のないときはトップページ）
+const BACK = { settings: { mark: '~s', to: '/_gekko16/settings' }, code: { mark: '~c', to: '/code/' }, about: { mark: '~a', to: '/about/' } };
 const sqs = new SQSClient({});
 const identity = new CognitoIdentityClient({});
 let verifier;
@@ -54,26 +58,15 @@ function json(statusCode, body) {
   return { statusCode, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify(body) };
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
-
-function page(title, body, script = '') {
+function page(title, main, opts) {
   return {
     statusCode: 200,
-    headers: {
-      'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
-      'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'",
-    },
-    body: `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(title)}</title><style>
-body{font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;line-height:1.7;color:#222;background:#fff}
-@media (prefers-color-scheme:dark){body{color:#ddd;background:#1e1e1e}input,select{background:#2a2a2a;color:#ddd}}
-h1{font-size:1.4rem}.muted{color:#888}label{display:block;margin-top:1rem}input,select{width:100%;padding:.4rem;font:inherit}
-button{margin-top:1rem;padding:.5rem 1.2rem;font:inherit}#msg{margin-top:1rem}
-</style></head><body><h1>${escapeHtml(title)}</h1>${body}${script ? `<script>${script}</script>` : ''}</body></html>`,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': CSP },
+    body: layout(title, main, opts),
   };
 }
+
+const LOGIN_AGAIN = '<a class="button" href="/_gekko16/login">もう一度ログインする</a>';
 
 function base64url(buf) {
   return Buffer.from(buf).toString('base64url');
@@ -86,7 +79,7 @@ function idVerifier(c) {
 
 async function login(event) {
   const c = await config();
-  const back = event.queryStringParameters?.next === 'settings' ? BACK_TO_SETTINGS : '';
+  const back = BACK[event.queryStringParameters?.next]?.mark ?? '';
   const state = base64url(crypto.randomBytes(18)) + back;
   const codeVerifier = base64url(crypto.randomBytes(48));
   const challenge = base64url(crypto.createHash('sha256').update(codeVerifier).digest());
@@ -103,7 +96,8 @@ async function callback(event) {
   const q = event.queryStringParameters ?? {};
   const pending = await verifyLogin(cookieOf(event, LOGIN_COOKIE));
   if (!pending || !q.code || q.state !== pending.state) {
-    return page('ログインをやり直してください', '<p>ログインの途中の情報が合いませんでした。</p><p><a href="/_gekko16/login">もう一度ログインする</a></p>');
+    return page('ログインをやり直してください', notice('worried', 'ログインをやり直してください',
+      `<p class="muted">ログインの途中の情報が合いませんでした。</p>${LOGIN_AGAIN}`));
   }
   const r = await fetch(`${c.cognitoDomain}/oauth2/token`, {
     method: 'POST',
@@ -115,17 +109,20 @@ async function callback(event) {
   });
   if (!r.ok) {
     log({ event: 'token-exchange-failed', status: r.status });
-    return page('ログインに失敗しました', '<p><a href="/_gekko16/login">もう一度ログインする</a></p>');
+    return page('ログインに失敗しました', notice('worried', 'ログインに失敗しました',
+      `<p class="muted">しばらくしてから、もう一度試してください。</p>${LOGIN_AGAIN}`));
   }
   const tokens = await r.json();
   const claims = await idVerifier(c).verify(tokens.id_token);
   const user = claims['cognito:username'];
-  if (!c.users.includes(user)) {
+  if (!c.users.includes(user) && !(c.viewers ?? []).includes(user)) {
     log({ event: 'login-not-allowed', user: String(user).slice(0, 40) });
-    return page('この環境は使えません', '<p>このアカウントには、作業環境が用意されていません。管理者に連絡してください。</p>');
+    return page('この環境は使えません', notice('worried', 'この環境は使えません',
+      '<p class="muted">このアカウントには、作業環境が用意されていません。<br>管理者に連絡してください。</p>'));
   }
   log({ event: 'login', user });
-  return redirect(q.state.endsWith(BACK_TO_SETTINGS) ? '/_gekko16/settings' : '/', [
+  const to = Object.values(BACK).find((b) => q.state.endsWith(b.mark))?.to ?? '/';
+  return redirect(to, [
     setCookie(SESSION_COOKIE, await signSession(user), SESSION_SECONDS),
     setCookie(ID_COOKIE, tokens.id_token, ID_SECONDS, '/_gekko16/'),
     setCookie(LOGIN_COOKIE, '', 0, '/_gekko16/'),
@@ -142,28 +139,87 @@ async function enqueueStart(user) {
   }));
 }
 
+// 起動待ちの画面の動き: 状態を 2 秒ごとに見て、3 つの段（起動 → 接続の準備 → まもなく）を進める。
+// あいさつは、利用者の PC の時刻で決める。待つ間のひと言は 10 秒ごとに入れ替える（事実だけを書く）
 const START_SCRIPT = `
-const msg = document.getElementById('msg');
-const labels = { starting: '作業環境を起動しています', resuming: '作業環境を再開しています', ready: '接続の準備をしています', error: '起動に失敗しました。しばらくしてから、このページを開き直してください' };
-let started = Date.now();
+const $ = (id) => document.getElementById(id);
+const user = document.body.querySelector('[data-user]').dataset.user;
+const h = new Date().getHours();
+const night = h >= 18 || h < 5;
+$('greet').textContent = (h >= 5 && h < 11 ? 'おはようございます' : night ? 'こんばんは' : 'こんにちは') + '、' + user + ' さん';
+if (night) $('sub').firstChild.textContent = '遅くまでおつかれさまです。作業環境を用意しています。';
+const tips = [
+  'AI が許可リストにない宛先へ送ろうとすると、gekko_16 が止めて記録に残します。',
+  'Claude と GitHub の鍵は、AI からは見えません。AI に見えるのは偽の値です。',
+  '作業ディレクトリは、作業環境を作り直してもそのまま残ります。',
+  'AI は、プロジェクトの外には書き込めません。',
+  'この作業環境は、' + user + ' さん専用です。ほかの人からは見えません。',
+  'タブを閉じて 1 時間たつと、作業環境は一時停止します。開き直すと続きから再開します。',
+];
+let tip = Math.floor(Math.random() * tips.length);
+$('tip').textContent = tips[tip];
+setInterval(() => {
+  $('tip').style.opacity = 0;
+  setTimeout(() => { tip = (tip + 1) % tips.length; $('tip').textContent = tips[tip]; $('tip').style.opacity = 1; }, 600);
+}, 10000);
+const steps = [...document.querySelectorAll('.step')];
+const started = Date.now();
+let now = 0, since = Date.now();
+function show(step) {
+  if (step !== now) { now = step; since = Date.now(); }
+  const t = (Date.now() - since) / 1000;
+  steps.forEach((el, i) => {
+    el.classList.toggle('now', i === now);
+    el.querySelector('i').style.width = (i < now ? 100 : i > now ? 0 : Math.round(90 * (1 - Math.exp(-t / 15)))) + '%';
+  });
+  $('msg').textContent = Math.round((Date.now() - started) / 1000) + ' 秒';
+}
 async function tick() {
   try {
     const s = await (await fetch('/_gekko16/status', { cache: 'no-store' })).json();
-    msg.textContent = (labels[s.phase] ?? '準備しています') + '（' + Math.round((Date.now() - started) / 1000) + ' 秒）';
-    if (s.phase === 'ready') {
-      const r = await fetch('/', { redirect: 'manual', cache: 'no-store' });
-      if (r.type !== 'opaqueredirect' && r.ok) { location.replace('/'); return; }
+    if (s.phase === 'error') {
+      $('greet').textContent = '起動できませんでした';
+      $('sub').textContent = 'しばらくしてから、このページを開き直してください。';
+      return;
     }
-  } catch (e) { msg.textContent = '状態を確かめられません。再試行しています'; }
+    if (s.phase === 'resuming') steps[0].lastChild.textContent = '再開';
+    if (s.phase === 'ready') {
+      show(1);
+      const r = await fetch('/code/', { redirect: 'manual', cache: 'no-store' });
+      if (r.type !== 'opaqueredirect' && r.ok) { show(2); setTimeout(() => location.replace('/code/'), 400); return; }
+    } else show(0);
+  } catch (e) { $('msg').textContent = '状態を確かめられません。再試行しています'; }
   setTimeout(tick, 2000);
 }
+show(0);
 tick();`;
 
+function step(label) {
+  return `<div class="step"><span class="mark">${gecko('normal', 27)}</span><span class="bar"><i></i></span><span>${label}</span></div>`;
+}
+
+// 閲覧だけの利用者（作業環境を持たない）に見せる知らせ
+const NO_WORKSPACE = () => page('作業環境がありません', notice('worried', 'この利用者には、作業環境がありません',
+  '<p class="muted">紹介ページは見られます。作業環境が要るときは、管理者に連絡してください。</p><a href="/">トップページへ</a>'));
+
+async function hasWorkspace(user) {
+  return (await config()).users.includes(user);
+}
+
 async function start(user) {
+  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
   await enqueueStart(user);
-  return page('作業環境を準備しています',
-    `<p id="msg">作業環境を起動しています</p><p class="muted">${escapeHtml(user)} としてログインしています。通常は 1 分ほどで切り替わります。このタブを閉じても、起動は続きます。</p>`,
-    START_SCRIPT);
+  const main = `<div class="wait" data-user="${escapeHtml(user)}">
+<div class="hero">${gecko('alive', 130)}</div>
+<h1 id="greet">こんにちは、${escapeHtml(user)} さん</h1>
+<p id="sub" class="muted">お茶をいれている間に、作業環境を用意しますね。<br>通常は 1 分ほどで切り替わります。</p>
+<div class="steps">${step('起動')}${step('接続の準備')}${step('まもなく')}</div>
+<p id="msg" class="muted" style="font-size:13px" role="status">0 秒</p>
+<div class="tip"><b>ひとこと</b><span id="tip"></span></div></div>`;
+  return page('作業環境を準備しています', main, {
+    script: START_SCRIPT,
+    footer: '<span>このタブを閉じても、起動は続きます。</span><nav><a href="/_gekko16/settings">鍵の登録</a><a href="/_gekko16/logout">ログアウト</a></nav>',
+  });
 }
 
 // 終了した MicroVM へ中継して 5xx になったとき、CloudFront がこのページを返す。
@@ -172,9 +228,9 @@ async function start(user) {
 const UNAVAILABLE_SCRIPT = `if (window.top === window) setTimeout(() => location.replace('/_gekko16/start'), 1000);`;
 
 function unavailable() {
-  return page('作業環境に接続できません',
-    '<p>作業環境に接続できません。起動し直しています。</p><p class="muted">切り替わらないときは、<a href="/_gekko16/start">起動待ちの画面</a>を開いてください。</p>',
-    UNAVAILABLE_SCRIPT);
+  return page('作業環境に接続できません', notice('worried', '作業環境に接続できません',
+    '<p class="muted">いま起動し直しています。<br>このまま少しお待ちください。</p><a href="/_gekko16/start">起動待ちの画面を開く</a>'),
+  { script: UNAVAILABLE_SCRIPT });
 }
 
 async function status(user) {
@@ -192,17 +248,19 @@ form.addEventListener('submit', async (ev) => {
   const r = await fetch('/_gekko16/settings', { method: 'POST', headers: { 'content-type': 'application/json', 'x-amz-content-sha256': hash }, body });
   if (r.status === 401) { location.href = '/_gekko16/login?next=settings'; return; }
   const j = await r.json().catch(() => ({}));
-  msg.textContent = r.ok ? '格納しました。次に Claude Code を起動したときから使われます。' : ('格納できませんでした: ' + (j.error ?? r.status));
+  msg.textContent = r.ok ? '登録しました。次に Claude Code を起動したときから使われます。' : ('登録できませんでした: ' + (j.error ?? r.status));
+  msg.classList.toggle('bad', !r.ok);
   if (r.ok) form.value.value = '';
 });`;
 
 function settingsPage(user) {
-  return page('秘密の格納',
-    `<p>${escapeHtml(user)} の作業環境で使う値を格納します。値は暗号化して保存し、この画面には二度と表示しません。</p>
+  return page('鍵の登録', `<div class="card">
+<div class="row"><div class="badge">${gecko('key', 66)}</div><h1 style="font-size:24px">鍵を登録します</h1></div>
+<p class="muted">Claude と GitHub の鍵を、${escapeHtml(user)} さんの作業環境に登録します。鍵は暗号化して保管します。AI からは見えず、この画面にも二度と表示しません。</p>
 <form id="f"><label>種類<select name="kind"><option value="claude-oauth">claude.ai のトークン（sk-ant-oat01- で始まる）</option>
 <option value="github-pat">GitHub の PAT（github_pat_ で始まる）</option></select></label>
-<label>値<input name="value" type="password" autocomplete="off" required></label><button type="submit">格納する</button></form>
-<p id="msg" role="status"></p><p><a href="/">作業環境へ戻る</a></p>`, SETTINGS_SCRIPT);
+<label>値<input name="value" type="password" autocomplete="off" required></label><button type="submit">登録する</button></form>
+<p id="msg" class="status" role="status"></p><a href="/">トップページへ</a></div>`, { script: SETTINGS_SCRIPT, nav: `<span>${escapeHtml(user)} さん</span><a href="/_gekko16/logout">ログアウト</a>` });
 }
 
 // ID トークンのクッキーを確かめる。セッションの利用者と違うか、期限が切れていれば null
@@ -228,11 +286,13 @@ async function userSsm(c, idToken) {
 }
 
 async function settings(user, event) {
+  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
   if (!(await idTokenOf(event, user))) return redirect('/_gekko16/login?next=settings');
   return settingsPage(user);
 }
 
 async function saveSetting(user, event) {
+  if (!(await hasWorkspace(user))) return json(403, { error: '作業環境がない' });
   const idToken = await idTokenOf(event, user);
   if (!idToken) return json(401, { error: 'ログインし直す' });
   let body;
@@ -258,6 +318,15 @@ async function saveSetting(user, event) {
   return json(200, { ok: true });
 }
 
+// トップページ。ログインしていなくても開ける
+async function home(user) {
+  if (!user) return page('gekko_16', landing(null).main);
+  const workspace = await hasWorkspace(user);
+  const running = workspace && (await readState(user))?.phase === 'ready';
+  const l = landing(user, { hasWorkspace: workspace, running });
+  return page('gekko_16', l.main, { nav: l.nav, script: l.script });
+}
+
 async function logout() {
   const c = await config();
   const q = new URLSearchParams({ client_id: c.clientId, logout_uri: `https://${c.domain}/_gekko16/bye` });
@@ -272,9 +341,13 @@ export async function handler(event) {
     if (path === '/_gekko16/callback') return await callback(event);
     if (path === '/_gekko16/unavailable') return unavailable();
     if (path === '/_gekko16/bye') {
-      return page('ログアウトしました', '<p><a href="/_gekko16/login">もう一度ログインする</a></p>');
+      return page('ログアウトしました', notice('sleepy', 'おつかれさまでした',
+        `<p class="muted">ログアウトしました。<br>作業ディレクトリは、そのまま残っています。</p>${LOGIN_AGAIN}`));
     }
     const user = await verifySession(cookieOf(event, SESSION_COOKIE));
+    if (path === '/' || path === '') return await home(user);
+    if (path === '/about') return redirect('/about/');
+    if (!path.startsWith('/_gekko16/')) return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
     if (!user) {
       return path === '/_gekko16/status' ? json(401, { error: 'ログインしていない' }) : redirect('/_gekko16/login');
     }
@@ -285,6 +358,6 @@ export async function handler(event) {
     return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
   } catch (e) {
     log({ event: 'error', path, name: e.name, message: String(e.message).slice(0, 300) });
-    return page('問題が起きました', '<p>しばらくしてから、もう一度試してください。</p>');
+    return page('問題が起きました', notice('worried', '問題が起きました', '<p class="muted">しばらくしてから、もう一度試してください。</p>'));
   }
 }

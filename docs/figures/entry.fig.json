@@ -1,7 +1,7 @@
 {
   "kind": "grid",
   "title": "入口の仕組み",
-  "desc": "開発者の要求は CloudFront に届く。/_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。それ以外の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。",
+  "desc": "開発者の要求は CloudFront に届く。トップページ（/）と /_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。VS Code（/code/）の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。紹介（/about/）の要求は、別の関数がクッキーを確かめてから、S3 の静的なページを返す。",
   "nodes": [
     {
       "id": "cog",
@@ -92,6 +92,16 @@
         "EventBridge",
         "Scheduler"
       ]
+    },
+    {
+      "id": "s3",
+      "row": 0,
+      "col": 1,
+      "icon": "icons/s3.svg",
+      "lines": [
+        "Amazon S3",
+        "紹介ページ"
+      ]
     }
   ],
   "edges": [
@@ -103,7 +113,7 @@
     {
       "from": "cf",
       "to": "web",
-      "label": "/_gekko16/*"
+      "label": "/、/_gekko16/*"
     },
     {
       "from": "web",
@@ -139,12 +149,17 @@
     {
       "from": "cf",
       "to": "fn",
-      "label": "それ以外"
+      "label": "/code/*"
     },
     {
       "from": "fn",
       "to": "mv",
       "label": "トークン付きで中継"
+    },
+    {
+      "from": "cf",
+      "to": "s3",
+      "label": "/about/*"
     }
   ],
   "note": "矢印は要求の向き。点線は、入口の行き先とトークンの流れ。"
