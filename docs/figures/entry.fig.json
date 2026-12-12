@@ -1,0 +1,151 @@
+{
+  "kind": "grid",
+  "title": "入口の仕組み",
+  "desc": "開発者の要求は CloudFront に届く。/_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。それ以外の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。",
+  "nodes": [
+    {
+      "id": "cog",
+      "row": 0,
+      "col": 2,
+      "icon": "icons/cognito.svg",
+      "lines": [
+        "Amazon Cognito",
+        "ログイン"
+      ]
+    },
+    {
+      "id": "dev",
+      "row": 1,
+      "col": 0,
+      "shape": "actor",
+      "lines": [
+        "開発者",
+        "ブラウザ"
+      ]
+    },
+    {
+      "id": "cf",
+      "row": 1,
+      "col": 1,
+      "icon": "icons/cloudfront.svg",
+      "lines": [
+        "CloudFront",
+        "入口"
+      ]
+    },
+    {
+      "id": "web",
+      "row": 1,
+      "col": 2,
+      "icon": "icons/lambda.svg",
+      "lines": [
+        "画面の Lambda",
+        "ログイン・起動待ち"
+      ]
+    },
+    {
+      "id": "fn",
+      "row": 2,
+      "col": 1,
+      "icon": "icons/cloudfront-functions.svg",
+      "lines": [
+        "CloudFront Functions",
+        "行き先を決める"
+      ]
+    },
+    {
+      "id": "worker",
+      "row": 2,
+      "col": 2,
+      "icon": "icons/lambda.svg",
+      "lines": [
+        "ワーカーの Lambda",
+        "起動・発行"
+      ]
+    },
+    {
+      "id": "sqs",
+      "row": 2,
+      "col": 3,
+      "icon": "icons/sqs.svg",
+      "lines": [
+        "SQS FIFO",
+        "利用者ごとに順に"
+      ]
+    },
+    {
+      "id": "mv",
+      "row": 3,
+      "col": 1,
+      "cls": "k1",
+      "lines": [
+        "Lambda MicroVM",
+        "本人の作業環境"
+      ]
+    },
+    {
+      "id": "sched",
+      "row": 3,
+      "col": 3,
+      "icon": "icons/eventbridge.svg",
+      "lines": [
+        "EventBridge",
+        "Scheduler"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "dev",
+      "to": "cf",
+      "label": "開く"
+    },
+    {
+      "from": "cf",
+      "to": "web",
+      "label": "/_gekko16/*"
+    },
+    {
+      "from": "web",
+      "to": "cog",
+      "label": "ログイン"
+    },
+    {
+      "from": "web",
+      "to": "sqs",
+      "label": "起動の指示"
+    },
+    {
+      "from": "sqs",
+      "to": "worker",
+      "label": "順に渡す"
+    },
+    {
+      "from": "sched",
+      "to": "sqs",
+      "label": "45 分ごと"
+    },
+    {
+      "from": "worker",
+      "to": "mv",
+      "label": "起動・再開"
+    },
+    {
+      "from": "worker",
+      "to": "fn",
+      "label": "KVS に書く",
+      "dotted": true
+    },
+    {
+      "from": "cf",
+      "to": "fn",
+      "label": "それ以外"
+    },
+    {
+      "from": "fn",
+      "to": "mv",
+      "label": "トークン付きで中継"
+    }
+  ],
+  "note": "矢印は要求の向き。点線は、入口の行き先とトークンの流れ。"
+}

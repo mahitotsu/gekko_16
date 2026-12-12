@@ -67,7 +67,7 @@ async function launch(mv, user) {
   return vm;
 }
 
-// 本人の MicroVM を RUNNING にする。proxy/gekko16-connect.mjs の ensureMicrovm と同じ手順
+// 本人の MicroVM を RUNNING にする（止まっていれば再開し、使えなければ新しく起動する）
 async function ensureRunning(mv, user) {
   const saved = await readState(user);
   let vm = saved?.microvmId ? await getMicrovm(mv, saved.microvmId) : null;

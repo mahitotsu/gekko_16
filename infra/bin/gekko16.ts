@@ -31,6 +31,7 @@ new EdgeStack(app, 'Gekko16Edge', {
   imageArn: workspace.imageArn,
   connectorArn: workspace.connectorArn,
   executionRoleArns: workspace.executionRoleArns,
+  secretsKeyArn: workspace.secretsKeyArn,
   idleSeconds: num('idleSeconds'),
   refreshMinutes: num('refreshMinutes'),
 });

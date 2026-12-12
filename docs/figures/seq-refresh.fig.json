@@ -1,0 +1,91 @@
+{
+  "kind": "sequence",
+  "title": "トークンの更新と、割り当ての解除の流れ",
+  "desc": "EventBridge Scheduler の予約で、ワーカーが 45 分ごとに MicroVM の状態を問い合わせる。動いていればトークンを発行し直して KVS を書き換え、次を予約する。一時停止か終了していれば、KVS の行き先とトークンを消し、予約をやめる。次に開くと、割り当ての流れになる。",
+  "participants": [
+    {
+      "id": "sched",
+      "name": "Scheduler",
+      "sub": "1 回だけの予約"
+    },
+    {
+      "id": "worker",
+      "name": "ワーカー",
+      "sub": "SQS FIFO 経由",
+      "cls": "k1"
+    },
+    {
+      "id": "mv",
+      "name": "MicroVM",
+      "sub": "本人の作業環境"
+    },
+    {
+      "id": "kvs",
+      "name": "KVS",
+      "sub": "CloudFront"
+    }
+  ],
+  "items": [
+    {
+      "from": "sched",
+      "to": "worker",
+      "label": "更新の指示"
+    },
+    {
+      "from": "worker",
+      "to": "mv",
+      "label": "状態を問い合わせる"
+    },
+    {
+      "from": "mv",
+      "to": "worker",
+      "label": "状態",
+      "type": "return"
+    },
+    {
+      "note": {
+        "over": [
+          "worker",
+          "kvs"
+        ],
+        "text": "RUNNING のとき"
+      }
+    },
+    {
+      "from": "worker",
+      "to": "mv",
+      "label": "入口のトークンを発行し直す"
+    },
+    {
+      "from": "worker",
+      "to": "kvs",
+      "label": "トークンを書き換える"
+    },
+    {
+      "from": "worker",
+      "to": "sched",
+      "label": "45 分後を予約する"
+    },
+    {
+      "note": {
+        "over": [
+          "worker",
+          "kvs"
+        ],
+        "text": "一時停止・終了のとき（割り当ての解除）"
+      }
+    },
+    {
+      "from": "worker",
+      "to": "kvs",
+      "label": "行き先とトークンを消す"
+    },
+    {
+      "from": "worker",
+      "to": "worker",
+      "label": "予約をやめる",
+      "type": "self"
+    }
+  ],
+  "note": "実線は呼び出し、破線は戻り。動いている MicroVM がなければ、予約も書き込みも起きない。"
+}

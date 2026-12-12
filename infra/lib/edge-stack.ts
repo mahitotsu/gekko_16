@@ -1,6 +1,7 @@
 // 入口: ブラウザ → CloudFront → 本人の MicroVM。EC2 を置かない。
 //   - viewer request の CloudFront Functions が、署名付きのクッキーで利用者を決め、KVS から行き先と入口のトークンを引く
 //   - /_gekko16/* は画面の Lambda（OAC 付きの関数 URL）: Cognito のログイン、起動待ち、秘密の格納
+//   - MicroVM が 5xx を返したら、カスタムエラー応答で /_gekko16/unavailable を返し、起動待ちの画面へ送る
 //   - 起動とトークンの更新は、SQS（FIFO、グループ = 利用者名）とワーカーの Lambda が行う。更新は Scheduler の 1 回だけの予約
 // 署名の鍵は、デプロイの後に edge/setup-key.mjs で作る（SSM の SecureString は CloudFormation で作れないため）。
 import * as path from 'node:path';
@@ -18,6 +19,7 @@ export interface EdgeStackProps extends StackProps {
   readonly imageArn: string;
   readonly connectorArn: string;
   readonly executionRoleArns: string[];
+  readonly secretsKeyArn: string;
   // 試験のときだけ縮める（E-11）。既定は 3600 秒と 45 分
   readonly idleSeconds?: number;
   readonly refreshMinutes?: number;
@@ -73,10 +75,7 @@ export class EdgeStack extends Stack {
       actions: ['ssm:GetParameter'],
       resources: [param(CONFIG_PARAMETER), param(SESSION_KEY_PARAMETER), param('/gekko16/users/*/microvm')],
     }));
-    web.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['ssm:PutParameter'],
-      resources: [param('/gekko16/users/*/claude-oauth-token'), param('/gekko16/users/*/github-pat')],
-    }));
+    // 秘密は、画面の Lambda の権限では書かない。ログインした本人の ID トークンを、ID プールで本人の資格情報に換えて書く
     queue.grantSendMessages(web);
     const webUrl = web.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
@@ -172,6 +171,13 @@ export class EdgeStack extends Stack {
           originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
         },
       },
+      // MicroVM が予定外に終わると、KVS の行き先は次の更新（最長 45 分後）まで古いまま残り、中継が 5xx になる。
+      // そのときは起動待ちの画面へ送り、ワーカーに新しい MicroVM を起動させる。
+      // 状態コードは 503 のままにし（VS Code の fetch が HTML を正常な応答と取り違えないように）、
+      // キャッシュしない（キャッシュのキーに利用者が入らないため、ほかの利用者に返さないように）。
+      errorResponses: [502, 503, 504].map((httpStatus) => ({
+        httpStatus, responseHttpStatus: 503, responsePagePath: '/_gekko16/unavailable', ttl: Duration.seconds(0),
+      })),
       priceClass: cloudfront.PriceClass.PRICE_CLASS_200,
       enableLogging: true,
       logBucket,
@@ -205,6 +211,47 @@ export class EdgeStack extends Stack {
       idTokenValidity: Duration.hours(1),
       preventUserExistenceErrors: true,
     });
+    // ---- ID プール: ID トークンを、本人の利用者名をタグに持つ一時的な資格情報に換える。
+    //      このロールは、本人のパスにだけ、秘密の鍵で書ける（タグ username を IAM と KMS の条件で照らす）
+    const providerName = `cognito-idp.${Aws.REGION}.amazonaws.com/${pool.userPoolId}`;
+    const identityPool = new cognito.CfnIdentityPool(this, 'Identities', {
+      identityPoolName: 'gekko16_identities',
+      allowUnauthenticatedIdentities: false,
+      allowClassicFlow: false,
+      cognitoIdentityProviders: [{ clientId: client.userPoolClientId, providerName, serverSideTokenCheck: false }],
+    });
+    new cognito.CfnIdentityPoolPrincipalTag(this, 'IdentityTags', {
+      identityPoolId: identityPool.ref,
+      identityProviderName: providerName,
+      principalTags: { username: 'cognito:username' },
+      useDefaults: false,
+    });
+    const secretsWriter = new iam.Role(this, 'SecretsWriter', {
+      roleName: 'gekko16-secrets-writer',
+      description: 'gekko16: a signed-in user writes their own secrets (Cognito identity pool, authenticated)',
+      maxSessionDuration: Duration.hours(1),
+      assumedBy: new iam.FederatedPrincipal('cognito-identity.amazonaws.com', {
+        StringEquals: { 'cognito-identity.amazonaws.com:aud': identityPool.ref },
+        'ForAnyValue:StringLike': { 'cognito-identity.amazonaws.com:amr': 'authenticated' },
+      }, 'sts:AssumeRoleWithWebIdentity').withSessionTags(),
+    });
+    const own = (name: string) => param(`/gekko16/users/\${aws:PrincipalTag/username}/${name}`);
+    secretsWriter.addToPolicy(new iam.PolicyStatement({
+      actions: ['ssm:PutParameter'], resources: [own('claude-oauth-token'), own('github-pat')],
+    }));
+    secretsWriter.addToPolicy(new iam.PolicyStatement({
+      actions: ['kms:Encrypt'],
+      resources: [props.secretsKeyArn],
+      conditions: {
+        StringEquals: { 'kms:ViaService': `ssm.${Aws.REGION}.amazonaws.com` },
+        StringLike: { 'kms:EncryptionContext:PARAMETER_ARN': own('*') },
+      },
+    }));
+    new cognito.CfnIdentityPoolRoleAttachment(this, 'IdentityRoles', {
+      identityPoolId: identityPool.ref,
+      roles: { authenticated: secretsWriter.roleArn },
+    });
+
     for (const user of props.users) {
       new cognito.CfnUserPoolUser(this, `User-${user}`, {
         userPoolId: pool.userPoolId, username: user, messageAction: 'SUPPRESS',
@@ -227,6 +274,9 @@ export class EdgeStack extends Stack {
         operatorRoleArn: operatorRole.roleArn,
         schedulerRoleArn: schedulerRole.roleArn,
         scheduleGroup: group.name,
+        identityPoolId: identityPool.ref,
+        identityProvider: providerName,
+        secretsKeyArn: props.secretsKeyArn,
       }),
     });
 

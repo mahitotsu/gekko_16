@@ -64,4 +64,28 @@ if [ "$KEEP_GITHUB" = 0 ]; then
   SED_ARGS+=(-e '/^# BEGIN github$/,/^# END github$/d')
 fi
 ( umask 077; sed "${SED_ARGS[@]}" /opt/gekko16/box/profile.toml > "$PROFILE_DIR/profile.toml" )
+
+# Claude Code の確認（このフォルダを信頼するか、初回の案内）を、作業ディレクトリ（/workspace とその下）では出さない。
+# Box は実行のたびに、~/.claude.json にある「案内の完了」と「プロジェクトの信頼」を、Box の中の設定へ写す
+# （@box/claude の claude.import-app-state。Box の中にまだない値だけを足す）。プロジェクトは git のルートか、今のフォルダ
+PROJECT=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || pwd -P)
+python3 -I - "$HOME/.claude.json" /workspace "$PROJECT" <<'PY'
+import json, os, sys
+path, roots = sys.argv[1], sys.argv[2:]
+try:
+    with open(path) as f:
+        doc = json.load(f)
+except (FileNotFoundError, ValueError):
+    doc = {}
+doc["hasCompletedOnboarding"] = True
+projects = doc.setdefault("projects", {})
+for root in roots:
+    if root == "/workspace" or root.startswith("/workspace/"):
+        projects.setdefault(root, {})["hasTrustDialogAccepted"] = True
+tmp = path + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump(doc, f)
+os.replace(tmp, path)
+PY
+
 exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "$@"

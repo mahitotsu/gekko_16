@@ -1,0 +1,108 @@
+{
+  "kind": "sequence",
+  "title": "終了した作業環境からの復旧の流れ",
+  "desc": "MicroVM が予定外に終わると、KVS には次の更新まで古い行き先が残り、中継は 5xx になる。CloudFront はカスタムエラー応答で、利用者に依らないエラーのページを返す。ページはブラウザに起動待ちの画面を開き直させ、ワーカーが終了を見て新しい MicroVM を起動し、新しい行き先で KVS を上書きする。",
+  "participants": [
+    {
+      "id": "dev",
+      "name": "開発者",
+      "sub": "ブラウザ"
+    },
+    {
+      "id": "cf",
+      "name": "CloudFront",
+      "sub": "関数とエラー応答",
+      "cls": "k1"
+    },
+    {
+      "id": "old",
+      "name": "終了した MicroVM",
+      "sub": "古い行き先"
+    },
+    {
+      "id": "web",
+      "name": "画面の Lambda",
+      "sub": "/_gekko16/*"
+    },
+    {
+      "id": "worker",
+      "name": "ワーカー",
+      "sub": "SQS FIFO 経由",
+      "cls": "k1"
+    }
+  ],
+  "items": [
+    {
+      "note": {
+        "over": [
+          "old"
+        ],
+        "text": "予定外に終了。KVS には古い行き先が残る"
+      }
+    },
+    {
+      "from": "dev",
+      "to": "cf",
+      "label": "URL を開く"
+    },
+    {
+      "from": "cf",
+      "to": "old",
+      "label": "古い行き先へ中継"
+    },
+    {
+      "from": "old",
+      "to": "cf",
+      "label": "5xx",
+      "type": "return"
+    },
+    {
+      "from": "cf",
+      "to": "web",
+      "label": "エラーのページを取る"
+    },
+    {
+      "from": "web",
+      "to": "cf",
+      "label": "利用者に依らないページ",
+      "type": "return"
+    },
+    {
+      "from": "cf",
+      "to": "dev",
+      "label": "接続できない（503）",
+      "type": "return"
+    },
+    {
+      "from": "dev",
+      "to": "web",
+      "label": "1 秒後に起動待ちの画面を開く"
+    },
+    {
+      "from": "web",
+      "to": "worker",
+      "label": "起動の指示を入れる"
+    },
+    {
+      "from": "worker",
+      "to": "worker",
+      "label": "終了を見て、新しく起動する",
+      "type": "self"
+    },
+    {
+      "from": "worker",
+      "to": "cf",
+      "label": "新しい行き先とトークンを書く"
+    },
+    {
+      "note": {
+        "over": [
+          "dev",
+          "cf"
+        ],
+        "text": "以降は割り当ての流れと同じ"
+      }
+    }
+  ],
+  "note": "実線は呼び出し、破線は戻り。エラーの応答はキャッシュしない。"
+}

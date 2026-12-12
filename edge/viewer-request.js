@@ -2,6 +2,7 @@
 //   クッキーがない・不正・期限切れ → /_gekko16/login へ 302（MicroVM には届かない）
 //   正しいが、本人の行き先が KVS にない → /_gekko16/start へ 302（起動待ちの画面）
 //   正しく、行き先がある → 行き先を本人の MicroVM のエンドポイントに差し替え、入口のトークンを付ける
+//   （行き先の MicroVM が終わっていて 5xx になったときは、CloudFront のカスタムエラー応答が起動待ちの画面へ送る）
 // クッキーは「利用者名.期限（UNIX 秒）.署名」。署名は HMAC-SHA256、鍵は KVS の hmac（edge/setup-key.mjs が書く）。
 // /_gekko16/* は別のビヘイビア（Lambda）に行くので、この関数は通らない。
 import cf from 'cloudfront';

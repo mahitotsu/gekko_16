@@ -1,11 +1,12 @@
-// 作業環境の静的な基盤。MicroVM そのものは、接続用プロキシ（proxy/）が利用者ごとに起動する。
+// 作業環境の静的な基盤。MicroVM そのものは、入口のワーカー（edge/、edge-stack.ts）が利用者ごとに起動する。
 import * as path from 'node:path';
 import {
-  Aws, CfnOutput, RemovalPolicy, Stack, Tags,
+  Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
   aws_cloudtrail as cloudtrail,
   aws_ec2 as ec2,
   aws_efs as efs,
   aws_iam as iam,
+  aws_kms as kms,
   aws_lambda as lambda,
   aws_logs as logs,
   aws_route53resolver as r53r,
@@ -32,6 +33,8 @@ export class WorkspaceStack extends Stack {
   public readonly imageArn: string;
   public readonly connectorArn: string;
   public readonly executionRoleArns: string[];
+  // 利用者の秘密（claude.ai のトークン、GitHub の PAT）を暗号化する鍵。入口の ID プールのロールが、これで書く
+  public readonly secretsKeyArn: string;
 
   constructor(scope: Construct, id: string, props: WorkspaceStackProps) {
     super(scope, id, props);
@@ -119,7 +122,72 @@ export class WorkspaceStack extends Stack {
         actions: ['ssm:GetParameter'],
         resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter/gekko16/users/${user}/*`],
       }));
+      // 秘密の鍵のポリシーが、このタグで本人のパスだけの復号を許す
+      Tags.of(role).add('username', user);
       execRoles.set(user, role);
+    }
+
+    // ---- 利用者の秘密の鍵。1 つの鍵で、利用者ごとの分け方は鍵のポリシーの条件で決める。
+    //      鍵のポリシーの root（AccountRootPrincipal）は、ルートユーザーではなく「このアカウント」を指し、可否を IAM に委ねる。
+    //      root には鍵の管理だけを許し、Decrypt は許さない（root に kms:* を許すと、IAM で kms:* を持つ管理者が復号できる）。
+    //      Encrypt は SSM 経由で、自分のタグ username と同じ利用者のパラメータに限って IAM に委ねる（入口の ID プールのロールが書く）。
+    //      Decrypt は、実行ロールが、自分のタグ username と同じ利用者のパラメータを読むときだけ許す。
+    const ssmService = `ssm.${Aws.REGION}.amazonaws.com`;
+    const ownParameters = `arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter/gekko16/users/\${aws:PrincipalTag/username}/*`;
+    const secretsKey = new kms.Key(this, 'SecretsKey', {
+      alias: 'gekko16-secrets',
+      description: 'gekko16 user secrets (claude.ai token, GitHub PAT). Only the owner execution role can decrypt',
+      enableKeyRotation: true,
+      pendingWindow: Duration.days(7),
+      removalPolicy: RemovalPolicy.DESTROY,
+      policy: new iam.PolicyDocument({
+        statements: [
+          new iam.PolicyStatement({
+            sid: 'KeyAdministrationOnly',
+            principals: [new iam.AccountRootPrincipal()],
+            actions: [
+              'kms:CreateAlias', 'kms:Describe*', 'kms:Enable*', 'kms:List*', 'kms:Put*', 'kms:Update*', 'kms:Revoke*',
+              'kms:Disable*', 'kms:Get*', 'kms:Delete*', 'kms:TagResource', 'kms:UntagResource',
+              'kms:ScheduleKeyDeletion', 'kms:CancelKeyDeletion', 'kms:RotateKeyOnDemand',
+            ],
+            resources: ['*'],
+          }),
+          new iam.PolicyStatement({
+            sid: 'EncryptOwnParametersThroughSsm',
+            principals: [new iam.AccountRootPrincipal()],
+            actions: ['kms:Encrypt'],
+            resources: ['*'],
+            conditions: {
+              StringEquals: { 'kms:ViaService': ssmService },
+              StringLike: { 'kms:EncryptionContext:PARAMETER_ARN': ownParameters },
+            },
+          }),
+        ],
+      }),
+    });
+    // 復号は、名前が gekko16-exec- で始まるロール（実行ロール）が、自分のタグ username と同じ利用者のパラメータを読むときだけ。
+    // Principal は root にして IAM に委ねるので、利用者が増えても鍵のポリシーは変わらない
+    const execRolePattern = `arn:${Aws.PARTITION}:iam::${Aws.ACCOUNT_ID}:role/gekko16-exec-*`;
+    secretsKey.addToResourcePolicy(new iam.PolicyStatement({
+      sid: 'ExecutionRoleDecryptsOwnParameters',
+      principals: [new iam.AccountRootPrincipal()],
+      actions: ['kms:Decrypt'],
+      resources: ['*'],
+      conditions: {
+        StringEquals: { 'kms:ViaService': ssmService },
+        StringLike: { 'kms:EncryptionContext:PARAMETER_ARN': ownParameters },
+        ArnLike: { 'aws:PrincipalArn': execRolePattern },
+      },
+    }));
+    for (const user of props.users) {
+      execRoles.get(user)!.addToPolicy(new iam.PolicyStatement({
+        actions: ['kms:Decrypt'],
+        resources: [secretsKey.keyArn],
+        conditions: {
+          StringEquals: { 'kms:ViaService': ssmService },
+          StringLike: { 'kms:EncryptionContext:PARAMETER_ARN': ownParameters },
+        },
+      }));
     }
 
     // ---- EFS: 利用者ごとのアクセスポイント。TLS が必須。ファイルシステムのポリシーが何も許さないので、
@@ -320,6 +388,7 @@ export class WorkspaceStack extends Stack {
     this.imageArn = image.attrImageArn;
     this.connectorArn = connector.attrArn;
     this.executionRoleArns = props.users.map((u) => execRoles.get(u)!.roleArn);
+    this.secretsKeyArn = secretsKey.keyArn;
 
     new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
     new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });

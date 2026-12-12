@@ -1,0 +1,141 @@
+{
+  "kind": "sequence",
+  "title": "作業環境の割り当て（起動・再開）の流れ",
+  "desc": "行き先がない利用者が URL を開くと、関数は起動待ちの画面へ送る。画面の Lambda は起動の指示を SQS FIFO に入れるだけで、ワーカーが MicroVM を再開か起動し、入口のトークンを発行して、行き先とトークンを KVS に書く。ブラウザは状態を問い合わせ、準備ができたら開き直し、関数がトークン付きで中継する。",
+  "participants": [
+    {
+      "id": "dev",
+      "name": "開発者",
+      "sub": "ブラウザ"
+    },
+    {
+      "id": "fn",
+      "name": "CloudFront",
+      "sub": "関数と KVS",
+      "cls": "k1"
+    },
+    {
+      "id": "web",
+      "name": "画面の Lambda",
+      "sub": "/_gekko16/*"
+    },
+    {
+      "id": "worker",
+      "name": "ワーカー",
+      "sub": "SQS FIFO 経由",
+      "cls": "k1"
+    },
+    {
+      "id": "mv",
+      "name": "MicroVM",
+      "sub": "本人の作業環境"
+    }
+  ],
+  "items": [
+    {
+      "from": "dev",
+      "to": "fn",
+      "label": "URL を開く"
+    },
+    {
+      "from": "fn",
+      "to": "fn",
+      "label": "クッキーで利用者を決め、KVS を引く",
+      "type": "self"
+    },
+    {
+      "note": {
+        "over": [
+          "fn"
+        ],
+        "text": "行き先がない"
+      }
+    },
+    {
+      "from": "fn",
+      "to": "dev",
+      "label": "起動待ちの画面へ 302",
+      "type": "return"
+    },
+    {
+      "from": "dev",
+      "to": "web",
+      "label": "起動待ちの画面を開く"
+    },
+    {
+      "from": "web",
+      "to": "worker",
+      "label": "起動の指示を入れる"
+    },
+    {
+      "from": "web",
+      "to": "dev",
+      "label": "起動待ちの画面",
+      "type": "return"
+    },
+    {
+      "from": "worker",
+      "to": "mv",
+      "label": "状態を問い合わせる"
+    },
+    {
+      "note": {
+        "over": [
+          "worker",
+          "mv"
+        ],
+        "text": "一時停止なら再開し、なければ新しく起動する"
+      }
+    },
+    {
+      "from": "worker",
+      "to": "mv",
+      "label": "再開・起動する"
+    },
+    {
+      "from": "mv",
+      "to": "worker",
+      "label": "RUNNING",
+      "type": "return"
+    },
+    {
+      "from": "worker",
+      "to": "fn",
+      "label": "行き先とトークンを書く"
+    },
+    {
+      "from": "worker",
+      "to": "worker",
+      "label": "45 分後の更新を予約する",
+      "type": "self"
+    },
+    {
+      "from": "dev",
+      "to": "web",
+      "label": "状態を問い合わせる（2 秒ごと）"
+    },
+    {
+      "from": "web",
+      "to": "dev",
+      "label": "準備ができた",
+      "type": "return"
+    },
+    {
+      "from": "dev",
+      "to": "fn",
+      "label": "開き直す"
+    },
+    {
+      "from": "fn",
+      "to": "mv",
+      "label": "トークン付きで中継"
+    },
+    {
+      "from": "mv",
+      "to": "dev",
+      "label": "VS Code",
+      "type": "return"
+    }
+  ],
+  "note": "実線は呼び出し、破線は戻り。KVS の変更が CloudFront の拠点に届くまで、通常 1 分ほどかかる。"
+}

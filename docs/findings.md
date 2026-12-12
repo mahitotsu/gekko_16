@@ -4,10 +4,10 @@
 
 ## 要旨
 - **Box と EFS は、追加の OS 権限 `ALL` を付けた MicroVM でだけ動いた（実験 1・2）。** 権限を付けない MicroVM では、root でも Box が起動せず、EFS もマウントできなかった。
-- **ブラウザの VS Code から、Box の中の Claude Code を使えた（実験 4）。** ターミナルでも拡張のチャット欄でも、claude.ai のプランのトークンで推論でき、ログインの画面は出なかった。VS Code のサーバーと拡張はビルドのときに焼き込め、実行中は Microsoft のドメインに届かなくても動いた。
-- **Box の中から GitHub に push でき、PAT は Box の中に見えなかった（実験 5）。** claude.ai のトークンも同じく、Box の中には本物と違う値だけが見えた。
-- **MicroVM の起動と入口のトークンの発行は、CloudTrail のデータイベントでだけ記録できる（実験 4・5）。** 既定の管理イベントには残らない。データイベントを有効にすると、SSO の利用者のセッション名つきで残った。
-- **Box の判定記録は、利用者ごとに CloudWatch Logs へ送れた（実験 5）。** 通信と Box のシェルの操作が残る。Claude Code 自身のファイル操作は、判定の対象にならない。DNS Firewall のログでは、利用者を見分けられない（送信元が、コネクタの ENI の IP になる）。
+- **ブラウザだけで、2 人が別々の作業環境から、Box の中の Claude Code を使えた（実験 4・6）。** ターミナルでも拡張のチャット欄でも推論でき、ログインの画面は出なかった。CloudFront の関数が、署名付きのクッキーで利用者を決め、本人の MicroVM にだけ中継した。起動を待つ時間は 1 分ほどだった。
+- **秘密は、Box の中に見えず、本人の実行ロールのほかは復号できなかった（実験 5・7）。** Box の中から GitHub に push でき、PAT と claude.ai のトークンは、Box の中には本物と違う値だけが見えた。専用の KMS の鍵にすると、アカウントの管理者も復号できなかった。
+- **起動とトークンの発行は CloudTrail のデータイベントに、Box の判定記録は利用者ごとの CloudWatch Logs に残せた（実験 4・5）。** 起動の記録は、既定の管理イベントには残らない。Claude Code 自身のファイル操作は、判定の対象にならない。DNS Firewall のログでは、利用者を見分けられない（送信元が、コネクタの ENI の IP になる）。
+- **AI は、作業環境の中でサーバーを立てられず、127.0.0.1 にも届かなかった（実験 8）。** 人が端末で動かしたサーバーも、別の端末からは届いたが、手元のブラウザでは見られなかった。
 
 ## 実験 1・2（2026-12-10）
 ### 条件
@@ -77,7 +77,7 @@ API は AWS MCP の `run_script`（boto3）で呼んだ。主な呼び出しは�
   - Claude Code の拡張と本体 2.1.341（同じ VSIX から取る）
   - 版と SHA-256 は [versions.env](../image/versions.env) にある。
 - **DNS Firewall:** 許可は `api.anthropic.com`、`github.com`、`api.github.com`、`*.amazonaws.com`。Microsoft のドメインは許可しない。
-- **推論:** 利用者自身の claude.ai のプランのトークン（`claude setup-token`）。利用者が [接続用プロキシ](../proxy/README.md) の `set-credential` で、Parameter Store に SecureString で格納した。
+- **推論:** 利用者自身の claude.ai のプランのトークン（`claude setup-token`）。利用者が接続用プロキシ（実験 6 で廃止。コミット `6ef5683` の `proxy/`）の `set-credential` で、Parameter Store に SecureString で格納した。
 - **入口:** 利用者の PC の接続用プロキシが、`http://localhost:8000` で受けて、MicroVM の 8000 番に中継した。
 
 ### 結果
@@ -107,14 +107,14 @@ API は AWS MCP の `run_script`（boto3）で呼んだ。主な呼び出しは�
 
 ### 再現の手順
 1. `cd infra && npm install && npx cdk deploy -c users=<利用者名>` で基盤を作る。
-2. 利用者が、[接続用プロキシの README](../proxy/README.md) の手順で、トークンを格納し、`up` でつなぐ。
+2. 利用者が、接続用プロキシ（コミット `6ef5683` の `proxy/`）の手順で、トークンを格納し、`up` でつなぐ。
 3. ブラウザで `http://localhost:8000` を開き、ターミナルとチャット欄を試す。
 
 ## 実験 5（2026-12-11）
 ### 条件
 実験 4 のスタックに、次の 3 つを足した（[infra/](../infra/)、[image/](../image/)）。イメージは版 3.0 になった。
 - **判定記録の送り先:** ロググループ `/gekko16/box` と、利用者ごとのストリーム。実行ロールは、本人のストリームにだけ書ける。Box のプロファイルの `[telemetry.cloudwatch_logs]` に、`secret.ref = "aws://"`（MicroVM の実行ロール）を書いた。
-- **GitHub の経路:** プロファイルの `[egress.github]` で、`github.com` への git の要求に、ゲートウェイが PAT を basic 認証で付ける。PAT は、利用者が [接続用プロキシ](../proxy/README.md) の `set-credential github-pat` で Parameter Store に格納した。検証用の private リポジトリだけに Contents の読み書きを許す fine-grained PAT を使った。
+- **GitHub の経路:** プロファイルの `[egress.github]` で、`github.com` への git の要求に、ゲートウェイが PAT を basic 認証で付ける。PAT は、利用者が接続用プロキシの `set-credential github-pat` で Parameter Store に格納した。検証用の private リポジトリだけに Contents の読み書きを許す fine-grained PAT を使った。
 - **CloudTrail の trail:** 資源の型 `AWS::Lambda::MicrovmImage` のデータイベントだけを、S3 と CloudWatch Logs（`/gekko16/cloudtrail`）に送る。型は [Lambda MicroVMs の監視の文書](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html) による。
 
 ### 結果
@@ -143,5 +143,142 @@ API は AWS MCP の `run_script`（boto3）で呼んだ。主な呼び出しは�
 
 ### 再現の手順
 1. `cd infra && npx cdk deploy -c users=<利用者名>` で、基盤を更新する。
-2. 利用者が、[接続用プロキシの README](../proxy/README.md) の手順で PAT を格納し、`terminate` の後に `up` で新しいイメージの MicroVM を起動する。
+2. 利用者が、接続用プロキシの手順で PAT を格納し、`terminate` の後に `up` で新しいイメージの MicroVM を起動する。
 3. チャット欄で、clone、commit、push と、プロジェクトの外への書き込みを頼む。CloudWatch Logs の `/gekko16/box` と `/gekko16/cloudtrail` で記録を見る。
+
+## 実験 6（2026-12-11〜12）
+### 条件
+実験 5 の基盤に、入口のスタック `Gekko16Edge`（[infra/lib/edge-stack.ts](../infra/lib/edge-stack.ts)、[edge/](../edge/README.md)）を足し、接続用プロキシをやめた。
+- **入口:** CloudFront（従量課金、WAF なし、既定のドメイン）。viewer request の CloudFront Functions が、署名付きのクッキーで利用者を決める。そのうえで、KeyValueStore（KVS）から本人の MicroVM の行き先と入口のトークンを引き、要求に付けて中継する。
+- **画面:** `/_gekko16/*` は Lambda の関数 URL（OAC 付き）に送る。ログイン（Cognito の Lite、認可コードと PKCE）、起動待ちの画面、秘密を格納する画面を受け持つ。
+- **起動と更新:** SQS FIFO（グループは利用者名）とワーカーの Lambda が行う。トークンは 45 分ごとに、EventBridge Scheduler の 1 回だけの予約で発行し直す。MicroVM が一時停止か終了していれば、KVS の行を消して予約をやめる。
+- **認可:** ワーカーは操作用のロールを、利用者名を SourceIdentity にして引き受ける。
+- **イメージ:** 版 5.0。実験 5 の版に、次を足した。
+  - Claude Code の拡張と本体を 2.1.346 にした。版と SHA-256 は、[bump-claude-code.mjs](../image/build/bump-claude-code.mjs) で Marketplace から取る。
+  - VS Code のサーバーに、ビルドのときに 3 つの手直しを入れた。起動行に、workspace trust を切る引数を足した。`product.json` と埋め込みの設定では、Marketplace の URL を空にした（[prefetch-vscode.sh](../image/build/prefetch-vscode.sh)）。
+  - ラッパーが、Claude Code の初回の案内とフォルダの trust の確認を済ませた状態を、設定ファイルに書く。
+  - ターミナルで選んだ文字をコピーする設定と、拡張の自動更新を切る設定を、Machine の設定に入れた。
+- **利用者:** alice と bob。1 人が 2 つのブラウザのプロファイルで、両方を演じた。推論には、実験者 1 人の claude.ai のトークンを、2 人の分に使った。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| E-1 | alice が、ブラウザだけで使い始める | 合格。ログイン、起動待ちの画面、英語の VS Code の順に進み、設定の画面で claude.ai のトークンを格納した。チャット欄で応答が返った |
+| E-2 | bob が、別のプロファイルで同時に使う | 合格。2 台が同時に動き、bob から alice のファイルは見えなかった |
+| E-3 | クッキーなし、偽のクッキー、名前の書き換え、期限切れ | 合格。どれも `/_gekko16/login` への 302 で、MicroVM に届かなかった |
+| E-4 | bob のクッキーで、ヘッダーや URL を変えて alice に届くか | 合格。利用者が送った `x-aws-*` と `x-forwarded-host` は関数が捨て、届かなかった |
+| E-5 | MicroVM のエンドポイントへ直接 | 合格。トークンなし、他人のトークン、期限切れのトークンは、どれも 403 |
+| E-6 | bob の MicroVM の中から、alice の資源に触れる | 合格。トークンの発行、alice の SSM、alice の判定記録は、bob の実行ロールでは拒否された。dev は root になれず、マウントもできない。IAM の評価でも、bob の実行ロールは alice のアクセスポイント経由のマウントを拒否された |
+| E-7 | 60 分を超えて使い続ける | 合格。90 分の間に予約でトークンを 2 回更新し、最初のトークンの期限の後も、ターミナル、チャット欄、再読み込みが通った |
+| E-8 | MicroVM を終了させてから開く | 合格。起動待ちの画面を通って新しい MicroVM（5.0）が起動し、EFS のファイルが残っていた |
+| E-9 | 記録で利用者を見分ける | 合格。CloudTrail の SourceIdentity と、Box の判定記録のストリームで、2 人を分けて辿れた。CloudFront のアクセスログには、クッキーを残さない設定のため、利用者名が入らない |
+| E-10 | 起動の途中でタブを閉じる。2 つのタブで開く | 合格。MicroVM は 1 台だけ起動し、タブを閉じても KVS への書き込みと予約まで進んだ。開き直すと、待ちなしで開いた |
+| E-11 | タブを閉じて放置する | 合格。1 時間後に一時停止し、次の予約で KVS の行を消した。開き直すと同じ MicroVM が再開し、メモリと `/tmp` が残っていた |
+
+イメージ 5.0 の改善も、alice で確かめた。フォルダの trust の確認と Claude Code の trust の確認は出ず、拡張の Update のボタンも出なかった。ターミナルで選んだ文字は、別の場所に貼り付けられた。
+
+起動待ちの画面に入ってから VS Code が開くまでの時間は、次のとおりだった。
+
+| 場面 | 時間 |
+|---|---|
+| 新しい MicroVM（4 件） | 17 秒、17 秒、47 秒、61 秒 |
+| 一時停止からの再開（2 件） | 31 秒、45 秒 |
+
+ワーカーが KVS に書くまでは 4〜8 秒で、残りは KVS の反映を待つ時間だった。CloudFront のアクセスログでは、書き込みから約 55 秒の間、関数が行き先なしの 302 を返し続けた例があった。
+
+### 途中で直したこと
+- **関数の `for...of`:** CloudFront Functions の実行環境は `for...of` を受け付けず、関数の実行時エラーになった。約 5 分の間、すべての利用者の要求が 503 になった。添字の for 文に直した。
+- **利用者が送るヘッダー:** 関数が付けるヘッダーと同じ名前のヘッダーを利用者が送ると、502 になった。`updateRequestOrigin` の customHeaders は、要求にある名前と重ねられない。関数の中で、利用者が送った同名のヘッダーを捨てるようにした。
+- **起動待ちの文言:** 最初の 2 回の実測（17 秒）から「20 秒ほど」と書いたが、のちに 61 秒かかった。「1 分ほど」に直した。
+- **Update のボタン:** サーバーの `product.json` を直しただけでは消えなかった。サーバーとブラウザの両方が、Marketplace の URL を自分の中に埋め込んでいるためである。埋め込みの 6 ファイルも空にした。
+
+### ほかに分かったこと
+- **入口のトークンは、期限の後もしばらく通った。** 期限 1 分のトークンは、期限の 32 秒後まで 200 で、62 秒後に 403 になった。
+- **新しく発行しても、前のトークンは期限まで使えた。** 一時停止中の MicroVM にも発行できた。
+- **期限が切れても、つながっている WebSocket は動き続けた。** 新しい要求だけが `Token authentication failed` で拒否された。
+- **MicroVM の状態の変化は、EventBridge に通知されない。** スキーマの登録簿 `aws.events` に、MicroVM のイベントはなかった。このため、ワーカーが予約のたびに状態を問い合わせる。
+- **2 回目の一時停止の途中で、MicroVM が終了した例があった。** 状態の理由は `Internal service error.` だった。EFS のファイルは残る。
+- **再開しても、VS Code のターミナルは残らなかった。** OS は起動し直しておらず、`serve-web` の外側のプロセスも残っていた。ただし、`serve-web` は画面のつながりがなくなると内側のサーバーを終わらせ、次に画面がつながったときに起動し直した。ターミナルのシェルと、その中で `&` で動かしたプロセスも消えた。
+- **2 つのタブで開くと、2 つ目は起動の指示として別に処理された。** 画面が 10 秒単位で作る重複排除 ID が、1 つ目と違ったためである。SQS FIFO が利用者ごとに順に処理するので、2 つ目は動いている MicroVM を見つけ、トークンを発行し直すだけで終わった。
+- **MicroVM の中の AWS CLI は、リージョンを指定しないと動かない。** 実行ロールの資格情報は IMDS から取れるが、リージョンは渡されない。
+- **CloudFront の定額の Free プランでは、KVS を使えない。** このため、従量課金で WAF なしにした。KVS の読み出しと関数の実行は、月 200 万回まで無料である。書き込みは、1,000 回あたり 1 ドルかかる。
+- **OAC 付きの関数 URL への POST には、本文の SHA-256 が要る。** 設定の画面の JS が、`x-amz-content-sha256` を付けて送る。Lambda には `x-forwarded-host` が届かない。
+- **Lambda の Node 24 の実行環境から、KVS に書けた。** KVS の API は SigV4A の署名が要り、実行環境の `@aws-sdk/signature-v4a` で足りた。
+
+### 再現の手順
+1. `cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c users=<利用者名,…>` で基盤と入口を作る。
+2. [入口の README](../edge/README.md) の管理者の手順で、署名の鍵を作り、利用者がパスワードを決める。
+3. 利用者が、ブラウザで出力の `Url` を開き、設定の画面でトークンを格納して、チャット欄を試す。
+
+## 実験 7（2026-12-12）
+### 条件
+実験 6 の基盤で、秘密の書き込みと暗号化を変えた。イメージは実験 6 と同じ版 5.0 で、作り直していない。
+- **鍵:** カスタマー管理の KMS の鍵 1 つ（[workspace-stack.ts](../infra/lib/workspace-stack.ts)）。鍵のポリシーは、アカウントには管理の操作だけを許す。暗号化と復号は、SSM を通すこと、暗号化のコンテキストのパラメータの ARN が本人のパスであることを条件に許す。本人は、資格情報のタグ `username` で決める。
+- **書き込み:** Cognito の ID プール（拡張フロー）で、ID トークンを一時的な資格情報に換える（[edge-stack.ts](../infra/lib/edge-stack.ts)）。Cognito の利用者名を、タグ `username` に写す。画面の Lambda からは、`ssm:PutParameter` を外した。
+- **復号:** 利用者ごとの実行ロールに、タグ `username` を付けた。
+- **利用者:** alice と bob。どちらも、設定の画面で claude.ai のトークンを貼り直した。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| K-1 | 設定の画面で、トークンを貼り直す | 合格（alice、bob）。パラメータの鍵が新しい鍵になった。書いた主体は ID プールのロールで、資格情報を得た記録に、本人の利用者名のタグが残った |
+| K-2 | Box の中の Claude Code で推論する | 合格（alice、bob）。応答が返り、CloudTrail に本人の実行ロールによる復号の記録が、本人のパラメータの ARN つきで残った。bob は、新しく起動した MicroVM で試した |
+| K-3 | 管理者（AdministratorAccess）が、復号して読む | 合格。KMS が、復号を許す資源ベースのポリシーがないとして拒否した |
+| K-4 | 他人の分を復号する・書く | 合格。IAM のポリシーの評価で、bob の実行ロールによる alice の分の復号と、bob の資格情報による alice のパスへの書き込みは、どちらも拒否だった。本人の分は許可だった |
+| K-5 | ログインから 1 時間後に、設定の画面を開く | 合格。ログインの画面へ送られ、パスワードを求められたあと、設定の画面に戻った |
+| R-1 | 作業環境を終了させてから、入口を開く | 合格（alice）。「接続できません」、起動待ち、新しい VS Code の順に出た。ワーカーは、終了した MicroVM を見つけて新しく起動し、5 秒後に行き先を書き換えた |
+| R-4 | ログインしていないブラウザで、`/_gekko16/unavailable` を開く | 合格。「接続できません」の画面が返った。起動待ちの画面を開くと、ログインの画面へ送られた |
+
+R-2（動いている作業環境で VS Code を開き直す）と R-3（一時停止した作業環境を開く）は、確かめていない。今回の変更は 5xx のときにだけ効くので、通常の流れは変わらないと判断した。一時停止からの再開は、変更の前に bob で確かめた。
+
+### 途中で直したこと
+- **終了した作業環境への中継:** 下の「ほかに分かったこと」の 502 の件を踏まえて、CloudFront のカスタムエラー応答を足した。中継先が 502・503・504 を返すと、`/_gekko16/unavailable` を返し、1 秒後に起動待ちの画面へ送る（[edge-stack.ts](../infra/lib/edge-stack.ts)）。R-1 と R-4 は、この変更の後に試した。
+- **暗号化の条件:** IAM のポリシーの評価で、bob の資格情報による alice のパスの暗号化が、許可になった。鍵のポリシーの暗号化の文に、本人のパスの条件を足した。
+- **鍵のポリシーの主体:** 最初は、実行ロールの ARN を並べていた。利用者が増えるたびに鍵のポリシーを書き換えずに済むよう、アカウントと、ロール名の条件（`gekko16-exec-*`）に変えた。そのあと、bob の実行ロールによる alice の分の復号が、許可と評価された。実行ロールの IAM の復号の文にも、本人のパスの条件を足した。
+
+### ほかに分かったこと
+- **鍵のポリシーの条件で、`${aws:PrincipalTag/username}` が効いた。** 実際の復号で確かめた。このため、利用者ごとに鍵を分けずに済む。
+- **ID プールのロールのセッション名には、利用者名が入らない。** セッション名は `CognitoIdentityCredentials` だった。利用者名は、`AssumeRoleWithWebIdentity` の記録のタグで辿る。
+- **Cognito のログインの状態も、1 時間ほどで切れた（推定）。** K-5 で、パスワードの入力なしでは通らなかったためである。
+- **MicroVM が、一時停止に入るところで終了した。** 起動から 7 時間 53 分で、状態の理由は `Internal service error.` だった。入口は KVS に古い行き先を残したまま中継し、ブラウザには 502 が出た。起動待ちの画面を直接開くと、新しい MicroVM が起動した。
+
+### 再現の手順
+1. `cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c users=<利用者名,…>` で、鍵と ID プールを作る。
+2. 利用者が、設定の画面でトークンを貼り直す。
+3. CloudTrail で、`PutParameter` の主体、`AssumeRoleWithWebIdentity` のタグ、`Decrypt` の主体とパラメータの ARN を確かめる。
+
+## 実験 8（2026-12-12）
+### 条件
+実験 7 の基盤で、作業環境の中での開発の仕方を確かめた。イメージは版 5.0 で、作り直していない。
+- **利用者:** alice と bob。どちらも dev（uid 1000、sudo なし）で、VS Code の端末から試した。
+- **開発サーバーの代わり:** `python3 -m http.server 3000`。
+- **AI:** VS Code の拡張の Claude Code に、curl を頼んだ。本体は Box の中で動く。
+- **端末のプロセス:** bob が、タブを閉じる前に `setsid` で `sleep` を起動した。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| D-1 | `setsid` で起動したプロセスが、タブを閉じたあとも残るか | 合格（bob）。タブを閉じて 1 時間後、serve-web は内側のサーバーを終わらせ、作業環境は一時停止した。開き直したあとも、`setsid` で起動したプロセスは、親が init、セッション ID が自分の PID のまま残っていた |
+| D-2 | 端末で動かしたサーバーに、VM の中から届くか | 合格（alice）。別の端末からの curl に応答した |
+| D-3 | そのサーバーを、手元のブラウザで見られるか | 見られなかった。VS Code に Ports のビューも、ポートを転送するコマンドもなかった。VS Code の Simple Browser で開いた `127.0.0.1` は手元の PC を指すので、接続が拒否された |
+| D-4 | Box の中の AI から、127.0.0.1 に届くか | 届かなかった。3000 番も、VS Code のサーバーの 8000 番も、`curl: access denied: 127.0.0.1` で失敗した。Claude Code 自身の制限を外しても同じだった |
+| D-5 | コンテナに要る機能が、dev のまま使えるか | 使えた。overlay と cgroup2 があり、ユーザー名前空間と PID 名前空間を作って `/proc` をマウントできた。コンテナのランタイムは入っていない |
+
+### ほかに分かったこと
+- **D-4 の拒否は、Box の判定記録に残らなかった。** curl の実行（`shell:exec`）は許可として残ったが、127.0.0.1 への接続の記録はなかった。Box の文書は、サンドボックスでの拒否はポリシーの判定ではないので、実行の履歴に出ないとしている（[how-box-works](https://github.com/strands-agents/box/blob/main/docs/cli/how-box-works.md)）。
+- **Box はポートに関係なく 127.0.0.1 への接続を止める（推定）。** 確かめたのは 3000 番と 8000 番である。Box の文書には、127.0.0.1 への接続を許す設定がない。中でポートを開けないことは、文書に明記されている（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)）。
+- **AI は、VS Code のサーバーに届かない。** VS Code のサーバーは、接続のトークンなしで 127.0.0.1:8000 で動いている。D-4 で、Box の中から届かないことを確かめた。
+- **MicroVM の入口は、要求ごとに行き先のポートを選べる。** ヘッダー `X-aws-proxy-port` で選び、入口のトークンが許すポートに限られる。gekko_16 の入口は、8000 番に固定している。
+- **AWS の Lambda MicroVMs の案内は、`ALL` の権限で containerd による入れ子のコンテナを動かせるとしている。** AWS MCP の Lambda MicroVMs のスキルに、この記述がある。開発者ガイドの本文には、この記述を見つけていない。
+
+確かめていないことは、次の 3 つである。
+
+- `&` と `nohup` だけで起動したプロセスが残るか。起動した `sleep 2000` は約 33 分で終わるので、作業環境が動いた約 1 時間のうちに終わっていた。
+- コンテナのランタイムを入れて、実際にコンテナを動かせるか。
+- 3000 番と 8000 番のほかのポートでも、Box が 127.0.0.1 への接続を止めるか。
+
+### 再現の手順
+1. VS Code の端末で、`python3 -m http.server 3000` を動かし、別の端末から `curl -s http://127.0.0.1:3000/` を実行する。
+2. 拡張の Claude Code に、同じ curl と、`http://127.0.0.1:8000/` への curl を頼む。
+3. 端末で `setsid sleep <秒数> &` を起動し、タブを閉じる。1 時間後に開き直し、`ps -o pid,ppid,sid,args -p <PID>` で残っているかを見る。
+4. 端末で `unshare -Urpfm --mount-proc sh -c 'echo ok'` を実行し、`/proc/filesystems` で overlay と cgroup2 を見る。

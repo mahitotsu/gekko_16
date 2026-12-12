@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1189.0",
+    "@aws-sdk/client-cognito-identity": "^3.1189.0",
     "@aws-sdk/client-lambda-microvms": "^3.1189.0",
     "@aws-sdk/client-scheduler": "^3.1189.0",
     "@aws-sdk/client-sqs": "^3.1189.0",
