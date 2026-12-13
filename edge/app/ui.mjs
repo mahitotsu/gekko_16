@@ -85,6 +85,7 @@ p{margin:0}.muted{color:var(--muted)}
 .tip b{font-size:12px;color:var(--link)}#tip{font-size:15px;transition:opacity .6s}
 .card{width:100%;max-width:520px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:32px;display:flex;flex-direction:column;gap:18px}
 .card.center{max-width:420px;align-items:center;text-align:center;gap:12px}
+.card.center p{text-wrap:balance;word-break:auto-phrase}
 .badge{flex:none;width:96px;height:96px;border-radius:50%;background:var(--soft);display:flex;align-items:center;justify-content:center}
 .row{display:flex;align-items:center;gap:16px}
 form{display:flex;flex-direction:column;gap:14px;margin:0}

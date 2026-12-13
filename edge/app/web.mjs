@@ -9,6 +9,7 @@
 //   /_gekko16/github/connect  … GitHub の認可（3LO）を始める。AgentCore Identity が返す認可 URL へ送る
 //   /_gekko16/github/callback … GitHub から戻る。セッションの利用者で CompleteResourceTokenAuth を呼び、トークンをボールトに入れる
 //   /_gekko16/logout, /_gekko16/bye … ログアウト
+//   /_gekko16/ended     … クッキーはあるのに通らないとき、理由（別の場所でログインした・期限切れ）を知らせてクッキーを消す
 //   /_gekko16/unavailable … MicroVM が 5xx を返したときに、CloudFront のカスタムエラー応答が返すページ。
 //                          利用者に依らない静的なページで、ブラウザに /_gekko16/start を開き直させる
 // 利用者は、セッションのクッキーだけで決める。URL や本文の値では決めない。
@@ -17,7 +18,7 @@ import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import {
-  SESSION_COOKIE, SESSION_SECONDS, config, readState, signSession, verifySession, signLogin, verifyLogin, log,
+  SESSION_COOKIE, SESSION_SECONDS, config, readState, createSession, readSession, verifySession, deleteSession, sessionEnd, signLogin, verifyLogin, log,
 } from './lib.mjs';
 import { CSP, escapeHtml, gecko, layout, notice } from './ui.mjs';
 import { landing } from './home.mjs';
@@ -27,7 +28,13 @@ const LOGIN_COOKIE = 'gekko16a';
 // 以前の版が付けていた ID トークンのクッキー。ログアウトで消すためだけに名前を残す
 const ID_COOKIE = 'gekko16i';
 // ログインの後の戻り先。state の末尾に印を付けて運ぶ（印のないときはトップページ）
-const BACK = { settings: { mark: '~s', to: '/_gekko16/settings' }, code: { mark: '~c', to: '/code/' }, about: { mark: '~a', to: '/about/' } };
+// /code/ と /about/ は Edge の関数がセッションを KVS で確かめる。KVS の書き込みがエッジに届くまで数秒から 1 分ほどかかるので、
+// ログインの直後は直接送らず、通るまで試してから移る画面（起動待ち、/_gekko16/ready）を通す
+const BACK = {
+  settings: { mark: '~s', to: '/_gekko16/settings' },
+  code: { mark: '~c', to: '/_gekko16/start' },
+  about: { mark: '~a', to: '/_gekko16/ready' },
+};
 const sqs = new SQSClient({});
 const secrets = new SecretsManagerClient({});
 let verifier;
@@ -73,6 +80,10 @@ function idVerifier(c) {
 
 async function login(event) {
   const c = await config();
+  // すでに有効なセッションがあれば、Cognito に送り直さない（エッジへの反映を待つ間に、ログインを繰り返さないため）
+  if (await verifySession(cookieOf(event, SESSION_COOKIE))) {
+    return redirect(BACK[event.queryStringParameters?.next]?.to ?? '/');
+  }
   const back = BACK[event.queryStringParameters?.next]?.mark ?? '';
   const state = base64url(crypto.randomBytes(18)) + back;
   const codeVerifier = base64url(crypto.randomBytes(48));
@@ -129,7 +140,7 @@ async function callback(event) {
   log({ event: 'login', user });
   const to = Object.values(BACK).find((b) => q.state.endsWith(b.mark))?.to ?? '/';
   return redirect(to, [
-    setCookie(SESSION_COOKIE, await signSession(user), SESSION_SECONDS),
+    setCookie(SESSION_COOKIE, await createSession(user), SESSION_SECONDS),
     setCookie(ID_COOKIE, '', 0, '/_gekko16/'),
     setCookie(LOGIN_COOKIE, '', 0, '/_gekko16/'),
   ]);
@@ -182,7 +193,10 @@ function show(step) {
 }
 async function tick() {
   try {
-    const s = await (await fetch('/_gekko16/status', { cache: 'no-store' })).json();
+    const res = await fetch('/_gekko16/status', { cache: 'no-store' });
+    // 待っている間にセッションが終わった（別の場所でログインした など）ときは、理由を知らせる画面へ
+    if (res.status === 401) { location.replace('/_gekko16/ended?next=code'); return; }
+    const s = await res.json();
     if (s.phase === 'error') {
       $('greet').textContent = '起動できませんでした';
       $('sub').textContent = 'しばらくしてから、このページを開き直してください。';
@@ -237,6 +251,32 @@ function unavailable() {
   return page('作業環境に接続できません', notice('worried', '作業環境に接続できません',
     '<p class="muted">いま起動し直しています。<br>このまま少しお待ちください。</p><a href="/_gekko16/start">起動待ちの画面を開く</a>'),
   { script: UNAVAILABLE_SCRIPT });
+}
+
+// ログインの直後に紹介ページへ移る前の待ち。/about/ が通る（エッジにセッションが届いた）まで試してから移る。
+// 見た目は起動待ちの画面にそろえ、何を待っているかと経過の秒数を出す
+const READY_SCRIPT = `
+const started = Date.now();
+async function tick() {
+  document.getElementById('msg').textContent = Math.round((Date.now() - started) / 1000) + ' 秒';
+  try {
+    const r = await fetch('/about/', { redirect: 'manual', cache: 'no-store' });
+    if (r.type !== 'opaqueredirect' && r.ok) { location.replace('/about/'); return; }
+  } catch (e) {}
+  setTimeout(tick, 2000);
+}
+tick();`;
+
+function ready() {
+  const main = `<div class="wait">
+<div class="hero">${gecko('alive', 130)}</div>
+<h1>紹介ページを用意しています</h1>
+<p class="muted">ログインの情報が、近くの配信拠点に届くのを待っています。<br>通常は数秒から 1 分ほどで切り替わります。</p>
+<p id="msg" class="muted" style="font-size:13px" role="status">0 秒</p></div>`;
+  return page('紹介ページを用意しています', main, {
+    script: READY_SCRIPT,
+    footer: '<nav><a href="/">トップページへ</a><a href="/_gekko16/logout">ログアウト</a></nav>',
+  });
 }
 
 async function status(user) {
@@ -311,17 +351,48 @@ async function githubCallback(user, event) {
   return redirect('/_gekko16/settings?linked=1');
 }
 
+// セッションを作ってから、この時間の間は「ログインの直後」とみなし、/code/ と /about/ へは待ちの画面を通す。
+// KVS の書き込みがエッジに届くまでの時間（実験 6 で 10〜60 秒）に、余裕を足した値
+const FRESH_MS = 90 * 1000;
+
 // トップページ。ログインしていなくても開ける
-async function home(user) {
-  if (!user) return page('gekko_16', landing(null).main);
+async function home(session) {
+  if (!session) return page('gekko_16', landing(null).main);
+  const { user } = session;
   const workspace = await hasWorkspace(user);
   const running = workspace && (await readState(user))?.phase === 'ready';
-  const l = landing(user, { hasWorkspace: workspace, running });
+  const fresh = Date.now() - session.createdAt < FRESH_MS;
+  const l = landing(user, { hasWorkspace: workspace, running, fresh });
   return page('gekko_16', l.main, { nav: l.nav, script: l.script });
 }
 
-async function logout() {
+// セッションが終わったことを知らせる画面。理由は、クッキーと KVS の元のストアから決める（URL の値は信じない）
+const ENDED = {
+  replaced: { mood: 'worried', title: '別の場所でログインしました',
+    text: '別のブラウザでログインしたため、<br>こちらはログアウトしました。<br>心当たりがなければ、<br>管理者に連絡してください。' },
+  expired: { mood: 'sleepy', title: 'ログインの期限が来ました', text: 'ログインしてから 8 時間たったので、ログアウトしました。' },
+  ended: { mood: 'sleepy', title: 'ログインが終わりました', text: 'もう一度ログインしてください。' },
+};
+
+async function ended(event, session) {
+  const nextKey = BACK[event.queryStringParameters?.next] ? event.queryStringParameters.next : '';
+  // Edge にまだ新しい行が届いていないだけなら、待ちの画面へ戻す
+  if (session) return redirect(BACK[nextKey]?.to ?? '/');
+  const cookie = cookieOf(event, SESSION_COOKIE);
+  const end = cookie ? await sessionEnd(cookie) : { reason: 'ended' };
+  const m = ENDED[end.reason];
+  log({ event: 'session-ended', reason: end.reason, user: end.user });
+  const again = `<a class="button" href="/_gekko16/login${nextKey ? `?next=${nextKey}` : ''}">もう一度ログインする</a>`;
+  return {
+    ...page(m.title, notice(m.mood, m.title, `<p class="muted">${m.text}</p>${again}`)),
+    cookies: [setCookie(SESSION_COOKIE, '', 0)],
+  };
+}
+
+async function logout(event, user) {
   const c = await config();
+  await deleteSession(cookieOf(event, SESSION_COOKIE), user);
+  log({ event: 'logout', user });
   const q = new URLSearchParams({ client_id: c.clientId, logout_uri: `https://${c.domain}/_gekko16/bye` });
   return redirect(`${c.cognitoDomain}/logout?${q}`, [setCookie(SESSION_COOKIE, '', 0), setCookie(ID_COOKIE, '', 0, '/_gekko16/')]);
 }
@@ -337,8 +408,13 @@ export async function handler(event) {
       return page('ログアウトしました', notice('sleepy', 'おつかれさまでした',
         `<p class="muted">ログアウトしました。<br>作業ディレクトリは、そのまま残っています。</p>${LOGIN_AGAIN}`));
     }
-    const user = await verifySession(cookieOf(event, SESSION_COOKIE));
-    if (path === '/' || path === '') return await home(user);
+    const session = await readSession(cookieOf(event, SESSION_COOKIE));
+    const user = session?.user ?? null;
+    const hasCookie = cookieOf(event, SESSION_COOKIE) !== undefined;
+    if (path === '/_gekko16/ended') return await ended(event, await readSession(cookieOf(event, SESSION_COOKIE), { fresh: true }));
+    // クッキーはあるのに通らないときは、黙ってログインへ戻さず、理由を知らせる
+    if (!session && hasCookie && path !== '/_gekko16/status') return redirect('/_gekko16/ended');
+    if (path === '/' || path === '') return await home(session);
     if (path === '/about') return redirect('/about/');
     if (!path.startsWith('/_gekko16/')) return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
     if (!user) {
@@ -351,7 +427,8 @@ export async function handler(event) {
     }
     if (path === '/_gekko16/github/connect') return await githubConnect(user);
     if (path === RETURN_PATH) return await githubCallback(user, event);
-    if (path === '/_gekko16/logout') return await logout();
+    if (path === '/_gekko16/ready') return ready();
+    if (path === '/_gekko16/logout') return await logout(event, user);
     return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
   } catch (e) {
     log({ event: 'error', path, name: e.name, message: String(e.message).slice(0, 300) });

@@ -68,10 +68,10 @@ docker run --rm -p 8080:80 $R/nginx:alpine
    cd infra
    npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob
    ```
-2. 出力の `KeyValueStoreArn` を使い、セッションに署名する鍵を作る。鍵の値は表示されない。
+2. ログインの途中のクッキーに署名する鍵を作る。鍵の値は表示されない。セッションのクッキーはセッション ID 方式で、この鍵を使わない。
    ```sh
    (cd edge/app && npm install)
-   node edge/setup-key.mjs <KeyValueStoreArn>
+   node edge/setup-key.mjs
    ```
 3. 出力の `Url` を、利用者に渡す。
 
@@ -147,7 +147,7 @@ unset P
 4. 入口のスタックをデプロイする。CDK が S3 に上げ、CloudFront のキャッシュを消す。
 
 ### 仕組みを知る
-- CloudFront の関数が、署名付きのクッキーで利用者を決める。そのうえで、KVS から本人の MicroVM の行き先と入口のトークンを引き、要求に付けて中継する。クッキーのない要求は、MicroVM に届かない。
+- CloudFront の関数が、セッションのクッキー（セッション ID）のハッシュで KVS のセッションの行を引き、利用者を決める。そのうえで、KVS から本人の MicroVM の行き先と入口のトークンを引き、要求に付けて中継する。クッキーのない要求は、MicroVM に届かない。
 - 起動とトークンの更新は、SQS（FIFO）とワーカーの Lambda が行う。トークンは 45 分ごとに発行し直す。作業環境が止まると、KVS の行を消す。
 - ワーカーは、操作用のロールを、利用者名を SourceIdentity にして引き受ける。CloudTrail では、`RunMicrovm` などを利用者ごとに辿れる。
 - 作業環境が予定外に終わると、KVS の行は次の更新まで残る。そのとき中継が 5xx になるので、CloudFront のエラー応答で `/_gekko16/unavailable` を返し、起動待ちの画面へ送る。

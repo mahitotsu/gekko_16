@@ -115,6 +115,11 @@ export class EdgeStack extends Stack {
       resources: [param(CONFIG_PARAMETER), param(SESSION_KEY_PARAMETER), param('/gekko16/users/*/microvm')],
     }));
     queue.grantSendMessages(web);
+    // セッションの行（s:<ハッシュ>、u:<利用者>:session）を、ログインで書き、ログアウトで消し、要求ごとに読む
+    web.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['cloudfront-keyvaluestore:DescribeKeyValueStore', 'cloudfront-keyvaluestore:GetKey', 'cloudfront-keyvaluestore:UpdateKeys'],
+      resources: [kvs.keyValueStoreArn],
+    }));
     const webUrl = web.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
     // ---- ワーカーと、MicroVM を操作するロール（利用者名を SourceIdentity にして引き受ける）

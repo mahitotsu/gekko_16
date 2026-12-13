@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import '@aws-sdk/signature-v4a';
 import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import {
-  CloudFrontKeyValueStoreClient, DescribeKeyValueStoreCommand, UpdateKeysCommand,
+  CloudFrontKeyValueStoreClient, DescribeKeyValueStoreCommand, GetKeyCommand, UpdateKeysCommand,
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
 
 export const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -43,20 +43,103 @@ function sameText(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-// セッションのクッキー: 「利用者名.期限（UNIX 秒）.署名」。Edge の関数（viewer-request.js）と同じ形
-export async function signSession(user) {
-  const exp = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
-  return `${user}.${exp}.${hmac(await sessionKey(), `${user}.${exp}`)}`;
+// セッション: クッキーには推測できない乱数（セッション ID）だけを入れる。有効かどうかは KVS の行で決まる。
+//   s:<SHA-256(ID) の 16 進> → 「利用者名.期限（UNIX 秒）」  … Edge の関数（viewer-request.js、site-auth.js）も引く
+//   u:<利用者>:session         → その利用者の今のセッションのハッシュ（1 人 1 つ）
+//   u:<利用者>:prev            → 前のセッションのハッシュ。新しいログインで、前のセッションの行を印
+//                                「!replaced.利用者名.時刻」に書き換える（中には入れないが、知らせの画面で理由を出せる）。
+//                                印は、その利用者の次のログインで消す。行は 1 人あたり、今と前の 2 つまで
+// KVS にはハッシュだけを置くので、KVS を読めてもクッキーは作れない。
+const SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
+const SESSION_CACHE_MS = 30 * 1000;
+const sessionCache = new Map();
+
+function sessionHash(id) {
+  return crypto.createHash('sha256').update(id).digest('hex');
+}
+
+async function getKvs(key) {
+  const { kvsArn } = await config();
+  try {
+    return (await kvs.send(new GetKeyCommand({ KvsARN: kvsArn, Key: key }))).Value;
+  } catch (e) {
+    if (e.name === 'ResourceNotFoundException') return null;
+    throw e;
+  }
+}
+
+// 新しいセッションを作り、その利用者の前のセッションを「別の場所でログインした」印に変える。戻り値はクッキーに入れる ID
+export async function createSession(user) {
+  const id = crypto.randomBytes(32).toString('base64url');
+  const hash = sessionHash(id);
+  const now = Math.floor(Date.now() / 1000);
+  const index = `u:${user}:session`;
+  const prevIndex = `u:${user}:prev`;
+  const [old, prev] = await Promise.all([getKvs(index), getKvs(prevIndex)]);
+  const puts = [{ Key: `s:${hash}`, Value: `${user}.${now + SESSION_SECONDS}` }, { Key: index, Value: hash }];
+  // 前のセッションがまだ有効なら、印に書き換える（ログアウト済みで行がなければ、印は作らない）
+  const oldValue = old ? await getKvs(`s:${old}`) : null;
+  if (old && oldValue && !oldValue.startsWith('!')) {
+    puts.push({ Key: `s:${old}`, Value: `!replaced.${user}.${now}` }, { Key: prevIndex, Value: old });
+  }
+  const deletes = prev && prev !== old ? [`s:${prev}`] : [];
+  try {
+    await updateKvs({ puts, deletes });
+  } catch (e) {
+    // 前の印の行がもうない（消す行がないと失敗になる）ときは、書くだけにする
+    if (e.name !== 'ResourceNotFoundException' || deletes.length === 0) throw e;
+    await updateKvs({ puts });
+  }
+  return id;
+}
+
+// クッキーはあるのに有効でないときの理由。画面の Lambda が、元のストアを読んで自分で決める（URL の値は信じない）
+//   replaced … 同じ利用者が別の場所でログインした。expired … 期限（8 時間）が切れた。ended … それ以外
+export async function sessionEnd(value) {
+  const id = String(value ?? '');
+  if (!SESSION_ID.test(id)) return { reason: 'ended' };
+  const v = await getKvs(`s:${sessionHash(id)}`);
+  const parts = String(v ?? '').split('.');
+  if (parts[0] === '!replaced' && NAME.test(parts[1] ?? '')) return { reason: 'replaced', user: parts[1], at: Number(parts[2]) * 1000 };
+  if (parts.length === 2 && NAME.test(parts[0]) && Number(parts[1]) * 1000 <= Date.now()) return { reason: 'expired', user: parts[0] };
+  return { reason: 'ended' };
+}
+
+// クッキーの ID から、利用者名とセッションを作った時刻（ミリ秒）を得る。KVS の元のストアを読むので、書いた直後から正しい。
+// 結果は 30 秒だけ覚える
+// fresh … キャッシュを使わず、元のストアを読む（終わりを知らせる画面で、古い結果に戻されないように）
+export async function readSession(value, { fresh = false } = {}) {
+  const id = String(value ?? '');
+  if (!SESSION_ID.test(id)) return null;
+  const hash = sessionHash(id);
+  const hit = sessionCache.get(hash);
+  if (!fresh && hit && hit.until > Date.now()) return hit.session;
+  const v = await getKvs(`s:${hash}`);
+  const [user, exp] = String(v ?? '').split('.');
+  const ok = NAME.test(user ?? '') && /^[0-9]{1,12}$/.test(exp ?? '') && Number(exp) * 1000 > Date.now();
+  if (!ok) {
+    sessionCache.delete(hash);
+    return null;
+  }
+  const session = { user, createdAt: (Number(exp) - SESSION_SECONDS) * 1000 };
+  sessionCache.set(hash, { session, until: Date.now() + SESSION_CACHE_MS });
+  return session;
 }
 
 export async function verifySession(value) {
-  const parts = String(value ?? '').split('.');
-  if (parts.length !== 3) return null;
-  const [user, exp, sig] = parts;
-  if (!NAME.test(user) || !/^[0-9]{1,12}$/.test(exp)) return null;
-  if (Number(exp) * 1000 < Date.now()) return null;
-  if (!sameText(hmac(await sessionKey(), `${user}.${exp}`), sig)) return null;
-  return user;
+  return (await readSession(value))?.user ?? null;
+}
+
+// ログアウト: そのセッションの行と、利用者の索引を消す
+export async function deleteSession(value, user) {
+  const id = String(value ?? '');
+  if (!SESSION_ID.test(id)) return;
+  const hash = sessionHash(id);
+  sessionCache.delete(hash);
+  const index = `u:${user}:session`;
+  const deletes = [`s:${hash}`];
+  if ((await getKvs(index)) === hash) deletes.push(index);
+  await updateKvs({ deletes });
 }
 
 // ログインの途中の値（state と PKCE の verifier）を、署名付きの短命のクッキーに入れる
