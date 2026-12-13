@@ -133,6 +133,7 @@ unset P
    chrome-headless-shell --no-sandbox --hide-scrollbars --force-device-scale-factor=2 --window-size=350,178 \
      --default-background-color=00000000 --screenshot=edge/branding/logo.png file:///tmp/logo.html
    ```
+   WSL で Chromium が動かないときは、Windows の Chrome（`chrome.exe --headless`）に同じオプションを付けて使う。Chrome が読み書きできるように、HTML と PNG は Windows 側のフォルダ（`%TEMP%` など）に置き、できた PNG を `edge/branding/logo.png` に写す。
 3. 入口のスタックをデプロイする。ロゴと CSS は、カスタムリソースが `SetUICustomization` で設定する。
 
 ### 紹介ページを直す

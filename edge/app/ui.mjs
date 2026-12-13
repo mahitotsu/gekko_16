@@ -1,30 +1,50 @@
-// 画面の見た目: マスコットのヤモリ（SVG）、共通の枠と CSS。外部のフォントや画像は読まない（CSP は default-src 'none'）。
+// 画面の見た目: マスコットのヤモリ（SVG、ステッカー風）、共通の枠と CSS。外部のフォントや画像は読まない（CSP は default-src 'none'）。
 // ヤモリは利用者ごとに変わらない静的な絵で、表情（mood）だけを選ぶ。
 //   normal … ふつう / alive … まばたきと尻尾の揺れ（起動待ち）/ sleepy … ねむい / worried … こまった / key … 鍵を持つ
 //   relieved … ほっとした（目を細めて笑う）
 
-const BODY = '#D4D0C8';
-const LINE = '#6F6A61';
-const BAND = '#B3ADA2';
-const INK = '#2B2A27';
-const TAIL = 'M100 160 C 100 200, 96 226, 116 236 C 136 246, 156 234, 150 218 C 146 207, 134 210, 136 220';
-const LEGS = 'M82 90 L54 74 M118 90 L146 74 M84 152 L56 170 M116 152 L144 170';
-const TOES = [[46, 74], [48, 65], [56, 63], [154, 74], [152, 65], [144, 63], [47, 170], [49, 179], [57, 181], [153, 170], [151, 179], [143, 181]];
+// ステッカー風: 太い濃い輪郭、平らな塗り、白い縁取り（台紙から切り抜いた形）と、わずかな影。
+// 同じ輪郭を、影 → 白い縁 → 濃い輪郭 → 塗り の順に重ねて描く。id や filter は使わない（同じページに何匹も置くため）
+const BODY = '#3E7C6B';
+const DARK = '#2A5A4E';
+const SPOT = '#E2B04A';
+const EYE = '#F2C14E';
+const INK = '#17211F';
+const TAIL = 'M100 158 C 100 192, 124 204, 124 224 C 124 242, 104 250, 90 242';
+const LEGS = 'M86 94 L62 86 L52 66 M114 94 L138 86 L148 66 M88 148 L64 160 L56 182 M112 148 L136 160 L144 182';
+const TOES = [[45, 63], [50, 57], [57, 59], [155, 63], [150, 57], [143, 59], [49, 186], [54, 191], [61, 189], [151, 186], [146, 191], [139, 189]];
+const HEAD = 'M100 18 C 122 18 136 36 134 54 C 132 72 118 82 100 82 C 82 82 68 72 66 54 C 64 36 78 18 100 18 Z';
+const EYES = [[75, 50], [125, 50]];
 
+// 輪郭の形を、太さ w（線のぶんの上乗せ）と色で描く。尻尾は、影・白い縁・輪郭の層ごとに g-tail を付けて一緒に揺らす（alive）。
+// 尻尾は塗りを重ねず、輪郭の色（黒）のまま見せる
+function silhouette(color, w) {
+  const toes = TOES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="${4.5 + w / 2}"/>`).join('');
+  const eyes = EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="${10 + w / 2}"/>`).join('');
+  return `<g fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round">`
+    + `<path class="g-tail" d="${TAIL}" stroke-width="${14 + w}"/><path d="${LEGS}" stroke-width="${10 + w}"/></g>`
+    + `<g fill="${color}" stroke="${color}" stroke-width="${w}" stroke-linejoin="round">${toes}`
+    + `<ellipse cx="100" cy="120" rx="23" ry="46"/><path d="${HEAD}"/>${eyes}</g>`;
+}
+
+const LIDS = EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="10" fill="${BODY}"/>`).join('');
 const FACES = {
-  open: `<g class="g-open"><circle cx="80" cy="45" r="5.5" fill="${INK}"/><circle cx="82.5" cy="42.5" r="1.8" fill="#fff"/>`
-    + `<circle cx="120" cy="45" r="5.5" fill="${INK}"/><circle cx="122.5" cy="42.5" r="1.8" fill="#fff"/></g>`,
-  blink: `<g class="g-blink" fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"><path d="M73 44 Q80 50 87 44"/><path d="M113 44 Q120 50 127 44"/></g>`,
-  smile: `<path d="M91 64 Q100 71 109 64" fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"/>`,
-  sleepy: `<g fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"><path d="M72 46 L88 46"/><path d="M112 46 L128 46"/></g>`
-    + `<circle cx="100" cy="66" r="2.6" fill="${INK}"/>`
-    + `<text x="132" y="24" font-size="18" font-weight="700" fill="${LINE}" font-family="system-ui,sans-serif">z</text>`
-    + `<text x="147" y="12" font-size="13" font-weight="700" fill="${LINE}" font-family="system-ui,sans-serif">z</text>`,
-  worried: `<g fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"><path d="M70 30 L87 26"/><path d="M130 30 L113 26"/>`
-    + `<path d="M90 66 Q95 62 100 66 Q105 70 110 66"/></g><circle cx="80" cy="47" r="5" fill="${INK}"/><circle cx="120" cy="47" r="5" fill="${INK}"/>`,
-  relieved: `<g fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"><path d="M73 47 Q80 40 87 47"/><path d="M113 47 Q120 40 127 47"/></g>`,
-  key: `<circle cx="160" cy="48" r="8" fill="none" stroke="#C9922E" stroke-width="4.5"/>`
-    + `<path d="M165 54 L180 70 M176 66 L172 70 M180 70 L176 74" fill="none" stroke="#C9922E" stroke-width="4.5" stroke-linecap="round"/>`,
+  open: `<g class="g-open" fill="${INK}"><ellipse cx="75" cy="50" rx="2.2" ry="7"/><ellipse cx="125" cy="50" rx="2.2" ry="7"/>`
+    + `<circle cx="78" cy="46" r="1.6" fill="#fff"/><circle cx="128" cy="46" r="1.6" fill="#fff"/></g>`,
+  blink: `<g class="g-blink">${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 51 L83 51"/><path d="M117 51 L133 51"/></g></g>`,
+  smile: `<path d="M93 70 Q100 74 107 70" fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"/>`,
+  sleepy: `${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 52 Q75 56 83 52"/><path d="M117 52 Q125 56 133 52"/></g>`
+    + `<circle cx="100" cy="70" r="2.6" fill="${INK}"/>`
+    + `<text x="140" y="22" font-size="18" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`
+    + `<text x="154" y="10" font-size="13" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`,
+  worried: `<g fill="${INK}"><ellipse cx="75" cy="52" rx="2.2" ry="5.5"/><ellipse cx="125" cy="52" rx="2.2" ry="5.5"/></g>`
+    + `<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M64 36 L84 32"/><path d="M136 36 L116 32"/>`
+    + `<path d="M91 71 Q95.5 67 100 71 Q104.5 75 109 71"/></g>`,
+  relieved: `${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 53 Q75 45 83 53"/><path d="M117 53 Q125 45 133 53"/></g>`,
+  key: `<g fill="none" stroke-linecap="round" stroke-linejoin="round">`
+    + `<g stroke="#fff" stroke-width="15"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g>`
+    + `<g stroke="${INK}" stroke-width="9"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g>`
+    + `<g stroke="${SPOT}" stroke-width="4.5"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g></g>`,
 };
 
 const FACE_OF = {
@@ -38,16 +58,16 @@ const FACE_OF = {
 
 // ヤモリの SVG。幅 size px、高さはその 1.3 倍
 export function gecko(mood = 'normal', size = 120, cls = '') {
-  const toes = TOES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="5.5"/>`).join('');
+  const toes = TOES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="4.5"/>`).join('');
   return `<svg class="gecko ${mood === 'alive' ? 'alive ' : ''}${cls}" viewBox="0 0 200 260" width="${size}" height="${Math.round(size * 1.3)}" aria-hidden="true">`
-    + `<g class="g-tail" fill="none" stroke-linecap="round"><path d="${TAIL}" stroke="${LINE}" stroke-width="17"/><path d="${TAIL}" stroke="${BODY}" stroke-width="11"/></g>`
-    + `<g fill="none" stroke-linecap="round"><path d="${LEGS}" stroke="${LINE}" stroke-width="14"/><path d="${LEGS}" stroke="${BODY}" stroke-width="8"/></g>`
-    + `<g fill="${BODY}" stroke="${LINE}" stroke-width="2.5">${toes}</g>`
-    + `<ellipse cx="100" cy="118" rx="24" ry="48" fill="${BODY}" stroke="${LINE}" stroke-width="3"/>`
-    + `<g fill="none" stroke="${BAND}" stroke-width="3" stroke-linecap="round"><path d="M87 98 Q100 104 113 98"/><path d="M85 118 Q100 124 115 118"/><path d="M87 138 Q100 144 113 138"/></g>`
-    + `<ellipse cx="100" cy="52" rx="30" ry="25" fill="${BODY}" stroke="${LINE}" stroke-width="3"/>`
-    + `<ellipse cx="84" cy="62" rx="5" ry="3" fill="#E9A9A0" opacity="0.6"/><ellipse cx="116" cy="62" rx="5" ry="3" fill="#E9A9A0" opacity="0.6"/>`
-    + `<g fill="#fff" stroke="${LINE}" stroke-width="2.5"><circle cx="80" cy="44" r="10"/><circle cx="120" cy="44" r="10"/></g>`
+    + `<g transform="translate(2 4)" opacity=".18">${silhouette(INK, 20)}</g>`
+    + silhouette('#fff', 16)
+    + silhouette(INK, 8)
+    + `<g fill="none" stroke="${BODY}" stroke-linecap="round" stroke-linejoin="round"><path d="${LEGS}" stroke-width="10"/></g>`
+    + `<g fill="${BODY}">${toes}<ellipse cx="100" cy="120" rx="23" ry="46"/><path d="${HEAD}"/></g>`
+    + `<path d="M100 84 L100 160" stroke="${DARK}" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>`
+    + `<g fill="${SPOT}"><circle cx="89" cy="104" r="4"/><circle cx="111" cy="118" r="4"/><circle cx="90" cy="136" r="3.5"/><circle cx="110" cy="150" r="3"/><circle cx="100" cy="34" r="3.5"/></g>`
+    + EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="10" fill="${EYE}"/>`).join('')
     + (FACE_OF[mood] ?? FACE_OF.normal)
     + '</svg>';
 }
