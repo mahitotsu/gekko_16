@@ -1,75 +1,109 @@
 // 画面の見た目: マスコットのヤモリ（SVG、ステッカー風）、共通の枠と CSS。外部のフォントや画像は読まない（CSP は default-src 'none'）。
 // ヤモリは利用者ごとに変わらない静的な絵で、表情（mood）だけを選ぶ。
-//   normal … ふつう / alive … まばたきと尻尾の揺れ（起動待ち）/ sleepy … ねむい / worried … こまった / key … 鍵を持つ
-//   relieved … ほっとした（目を細めて笑う）
+//   normal … ふつう / alive … まばたきと体のわずかな揺れ（起動待ち）/ sleepy … ねむい / worried … こまった / key … 鍵を持つ
+//   relieved … ほっとした（目を細める）
 
 // ステッカー風: 太い濃い輪郭、平らな塗り、白い縁取り（台紙から切り抜いた形）と、わずかな影。
 // 同じ輪郭を、影 → 白い縁 → 濃い輪郭 → 塗り の順に重ねて描く。id や filter は使わない（同じページに何匹も置くため）
+// 背中側から見た姿。頭はくさび形で、目は頭の左右のふちに張り出す。口は描かない（上からは見えない）。
+// 胴と尻尾は 1 本の背骨の曲線から作り、胴を「く」の字に、尻尾を逆向きにくねらせる。前脚は前へ、後ろ脚は後ろへ広げる。
 const BODY = '#3E7C6B';
 const DARK = '#2A5A4E';
 const SPOT = '#E2B04A';
 const EYE = '#F2C14E';
 const INK = '#17211F';
-const TAIL = 'M100 158 C 100 192, 124 204, 124 224 C 124 242, 104 250, 90 242';
-const LEGS = 'M86 94 L62 86 L52 66 M114 94 L138 86 L148 66 M88 148 L64 160 L56 182 M112 148 L136 160 L144 182';
-const TOES = [[45, 63], [50, 57], [57, 59], [155, 63], [150, 57], [143, 59], [49, 186], [54, 191], [61, 189], [151, 186], [146, 191], [139, 189]];
-const HEAD = 'M100 18 C 122 18 136 36 134 54 C 132 72 118 82 100 82 C 82 82 68 72 66 54 C 64 36 78 18 100 18 Z';
-const EYES = [[75, 50], [125, 50]];
 
-// 輪郭の形を、太さ w（線のぶんの上乗せ）と色で描く。尻尾は、影・白い縁・輪郭の層ごとに g-tail を付けて一緒に揺らす（alive）。
-// 尻尾は塗りを重ねず、輪郭の色（黒）のまま見せる
+// 形は読み込みのときに 1 回だけ計算する（利用者や表情で変わらない）
+const G = (() => {
+  const r1 = (n) => Math.round(n * 10) / 10;
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1]];
+  const mul = (a, k) => [a[0] * k, a[1] * k];
+  const unit = (a) => { const l = Math.hypot(a[0], a[1]) || 1; return [a[0] / l, a[1] / l]; };
+  const left = (d) => unit([-d[1], d[0]]);
+  const at = (p, t) => { const u = 1 - t; return [0, 1].map((i) => u * u * u * p[0][i] + 3 * u * u * t * p[1][i] + 3 * u * t * t * p[2][i] + t * t * t * p[3][i]); };
+  const dir = (p, t) => { const u = 1 - t; return [0, 1].map((i) => 3 * u * u * (p[1][i] - p[0][i]) + 6 * u * t * (p[2][i] - p[1][i]) + 3 * t * t * (p[3][i] - p[2][i])); };
+  const pt = (q) => `${r1(q[0])} ${r1(q[1])}`;
+  const b = 0.6; // くねりの強さ
+  const B = [[100, 82], [100 + 8 * b, 104], [100 + 26 * b, 130], [100 + 6 * b, 156]]; // 首から腰
+  const T = [B[3], add(B[3], mul(unit(dir(B, 1)), 34)), [78, 238], [26, 238]]; // 尻尾: 長く、細く、大きな弧
+  const width = (t) => (t < 0.15 ? 12 + 5 * t / 0.15 : t < 0.55 ? 17 + 2 * (t - 0.15) / 0.4 : 19 - 4 * (t - 0.55) / 0.45);
+  const rib = [];
+  for (let i = 0; i <= 40; i++) rib.push([at(B, i / 40), dir(B, i / 40), width(i / 40)]);
+  for (let i = 1; i <= 50; i++) rib.push([at(T, i / 50), dir(T, i / 50), Math.max(1.6, 14 * (1 - i / 50) ** 1.1)]);
+  const L = rib.map(([p, d, w]) => add(p, mul(left(d), w)));
+  const R = rib.map(([p, d, w]) => add(p, mul(left(d), -w))).reverse();
+  const body = `M${L.map(pt).join('L')}L${R.map(pt).join('L')}Z`;
+  const up = mul(unit(dir(B, 0)), -1);
+  const head = `translate(${pt(B[0])}) rotate(${r1(Math.atan2(up[0], -up[1]) * 180 / Math.PI - 6 * b)})`;
+  const legs = [], toes = [];
+  for (const [t, side, fore] of [[0.2, 1, true], [0.2, -1, true], [0.9, 1, false], [0.9, -1, false]]) {
+    const p = at(B, t), back = unit(dir(B, t)), n = mul(left(back), side);
+    // 前脚: ひじを少し後ろへ、手は前へ。後ろ脚: ひざを前へ、足先は後ろへ（本物のヤモリの折れ方）
+    const s = add(p, mul(n, 10));
+    const e = fore ? add(add(s, mul(n, 24)), mul(back, 6)) : add(add(s, mul(n, 22)), mul(back, -16));
+    const f = fore ? add(add(e, mul(n, 6)), mul(back, -20)) : add(add(e, mul(n, 8)), mul(back, 26));
+    legs.push(`M${pt(s)}L${pt(e)}L${pt(f)}`);
+    const v = unit(add(n, mul(back, fore ? -1.2 : 1.4)));
+    const a0 = Math.atan2(v[1], v[0]);
+    for (const da of [-64, -32, 0, 32, 64]) { const a = a0 + da * Math.PI / 180; toes.push([f, add(f, [13 * Math.cos(a), 13 * Math.sin(a)])]); }
+  }
+  const spine = `M${Array.from({ length: 21 }, (_, i) => pt(at(B, 0.08 + 0.9 * i / 20))).join('L')}`;
+  const spots = [[0.3, 7, 3.5], [0.48, -8, 3.5], [0.66, 7, 3], [0.84, -6, 2.8]].map(([t, o, r]) => [add(at(B, t), mul(left(dir(B, t)), o)), r]);
+  const bands = [0.16, 0.32, 0.48, 0.64].map((t) => { const w = 14 * (1 - t) ** 1.1 - 1, n = left(dir(T, t)); return `M${pt(add(at(T, t), mul(n, w)))}L${pt(add(at(T, t), mul(n, -w)))}`; });
+  return { body, head, legs: legs.join(''), toeLines: toes.map(([a, c]) => `M${pt(a)}L${pt(c)}`).join(''), pads: toes.map(([, c]) => c), spine, spots, bands: bands.join(''), r1 };
+})();
+const HEAD = 'M-13 6 C-21 2 -23 -12 -22 -26 C-20 -44 -10 -63 0 -65 C10 -63 20 -44 22 -26 C23 -12 21 2 13 6 Z';
+const EYES = [[-21, -30], [21, -30]];
+const out = (x, d) => x + (x < 0 ? -d : d); // 目の中で、頭の外側へ寄せる
+
+// 輪郭の形を、太さ w（線のぶんの上乗せ）と色で描く
 function silhouette(color, w) {
-  const toes = TOES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="${4.5 + w / 2}"/>`).join('');
-  const eyes = EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="${10 + w / 2}"/>`).join('');
-  return `<g fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round">`
-    + `<path class="g-tail" d="${TAIL}" stroke-width="${14 + w}"/><path d="${LEGS}" stroke-width="${10 + w}"/></g>`
-    + `<g fill="${color}" stroke="${color}" stroke-width="${w}" stroke-linejoin="round">${toes}`
-    + `<ellipse cx="100" cy="120" rx="23" ry="46"/><path d="${HEAD}"/>${eyes}</g>`;
+  const pads = G.pads.map((c) => `<circle cx="${G.r1(c[0])}" cy="${G.r1(c[1])}" r="${2.6 + w * 0.22}"/>`).join('');
+  const eyes = EYES.map(([x, y]) => `<ellipse cx="${x}" cy="${y}" rx="${7 + w / 2}" ry="${9 + w / 2}"/>`).join('');
+  return `<g fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round"><path d="${G.legs}" stroke-width="${6.5 + w}"/><path d="${G.toeLines}" stroke-width="${2.2 + w * 0.25}"/></g>`
+    + `<g fill="${color}">${pads}</g><g fill="${color}" stroke="${color}" stroke-width="${w}" stroke-linejoin="round"><path d="${G.body}"/><g transform="${G.head}"><path d="${HEAD}"/>${eyes}</g></g>`;
 }
 
-const LIDS = EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="10" fill="${BODY}"/>`).join('');
+const LINE = `fill="none" stroke="${INK}" stroke-width="3.4" stroke-linecap="round"`;
+const EYE_FILL = EYES.map(([x, y]) => `<ellipse cx="${x}" cy="${y}" rx="7" ry="9" fill="${EYE}"/>`).join('');
+const LIDS = EYES.map(([x, y]) => `<ellipse cx="${x}" cy="${y}" rx="7" ry="9" fill="${BODY}"/>`).join('');
 const FACES = {
-  open: `<g class="g-open" fill="${INK}"><ellipse cx="75" cy="50" rx="2.2" ry="7"/><ellipse cx="125" cy="50" rx="2.2" ry="7"/>`
-    + `<circle cx="78" cy="46" r="1.6" fill="#fff"/><circle cx="128" cy="46" r="1.6" fill="#fff"/></g>`,
-  blink: `<g class="g-blink">${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 51 L83 51"/><path d="M117 51 L133 51"/></g></g>`,
-  smile: `<path d="M93 70 Q100 74 107 70" fill="none" stroke="${INK}" stroke-width="2.5" stroke-linecap="round"/>`,
-  sleepy: `${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 52 Q75 56 83 52"/><path d="M117 52 Q125 56 133 52"/></g>`
-    + `<circle cx="100" cy="70" r="2.6" fill="${INK}"/>`
-    + `<text x="140" y="22" font-size="18" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`
-    + `<text x="154" y="10" font-size="13" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`,
-  worried: `<g fill="${INK}"><ellipse cx="75" cy="52" rx="2.2" ry="5.5"/><ellipse cx="125" cy="52" rx="2.2" ry="5.5"/></g>`
-    + `<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M64 36 L84 32"/><path d="M136 36 L116 32"/>`
-    + `<path d="M91 71 Q95.5 67 100 71 Q104.5 75 109 71"/></g>`,
-  relieved: `${LIDS}<g fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"><path d="M67 53 Q75 45 83 53"/><path d="M117 53 Q125 45 133 53"/></g>`,
-  key: `<g fill="none" stroke-linecap="round" stroke-linejoin="round">`
-    + `<g stroke="#fff" stroke-width="15"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g>`
-    + `<g stroke="${INK}" stroke-width="9"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g>`
-    + `<g stroke="${SPOT}" stroke-width="4.5"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g></g>`,
+  open: `<g class="g-open">${EYE_FILL}${EYES.map(([x, y]) => `<ellipse cx="${out(x, 2)}" cy="${y}" rx="1.8" ry="6.5" fill="${INK}"/><circle cx="${out(x, 3.5)}" cy="${y - 4}" r="1.3" fill="#fff"/>`).join('')}</g>`,
+  blink: `<g class="g-blink">${LIDS}${EYES.map(([x, y]) => `<path d="M${x} ${y - 7} L${x} ${y + 7}" ${LINE}/>`).join('')}</g>`,
+  sleepy: LIDS + EYES.map(([x, y]) => `<path d="M${x} ${y - 6} Q${out(x, 3)} ${y} ${x} ${y + 6}" ${LINE}/>`).join(''),
+  worried: EYE_FILL + EYES.map(([x, y]) => `<ellipse cx="${out(x, 2)}" cy="${y + 1}" rx="1.8" ry="4" fill="${INK}"/>`).join('')
+    + `<path d="M-28 -45 L-15 -41" ${LINE}/><path d="M28 -45 L15 -41" ${LINE}/>`,
+  relieved: LIDS + EYES.map(([x, y]) => `<path d="M${out(x, -2)} ${y - 6} Q${out(x, 5)} ${y} ${out(x, -2)} ${y + 6}" ${LINE}/>`).join(''),
 };
-
+const ZZZ = `<text x="150" y="40" font-size="18" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`
+  + `<text x="164" y="26" font-size="13" font-weight="800" fill="${INK}" font-family="system-ui,sans-serif">z</text>`;
+const KEY = `<g fill="none" stroke-linecap="round" stroke-linejoin="round">`
+  + [['#fff', 15], [INK, 9], [SPOT, 4.5]].map(([c, w]) => `<g stroke="${c}" stroke-width="${w}"><circle cx="164" cy="44" r="8"/><path d="M169 50 L184 66 M180 62 L176 66 M184 66 L180 70"/></g>`).join('')
+  + '</g>';
 const FACE_OF = {
-  normal: FACES.open + FACES.smile,
-  alive: FACES.open + FACES.blink + FACES.smile,
-  sleepy: FACES.sleepy,
-  worried: FACES.worried,
-  key: FACES.open + FACES.smile + FACES.key,
-  relieved: FACES.relieved + FACES.smile,
+  normal: [FACES.open, ''],
+  alive: [FACES.open + FACES.blink, ''],
+  sleepy: [FACES.sleepy, ZZZ],
+  worried: [FACES.worried, ''],
+  key: [FACES.open, KEY],
+  relieved: [FACES.relieved, ''],
 };
 
-// ヤモリの SVG。幅 size px、高さはその 1.3 倍
+// ヤモリの SVG。幅 size px、高さはその 1.3 倍。alive は、まばたきと体のわずかな揺れ（起動待ち）
 export function gecko(mood = 'normal', size = 120, cls = '') {
-  const toes = TOES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="4.5"/>`).join('');
-  return `<svg class="gecko ${mood === 'alive' ? 'alive ' : ''}${cls}" viewBox="0 0 200 260" width="${size}" height="${Math.round(size * 1.3)}" aria-hidden="true">`
+  const [face, extra] = FACE_OF[mood] ?? FACE_OF.normal;
+  const pads = G.pads.map((c) => `<circle cx="${G.r1(c[0])}" cy="${G.r1(c[1])}" r="2.6"/>`).join('');
+  return `<svg class="gecko ${mood === 'alive' ? 'alive ' : ''}${cls}" viewBox="0 0 200 260" width="${size}" height="${Math.round(size * 1.3)}" aria-hidden="true"><g class="g-all">`
     + `<g transform="translate(2 4)" opacity=".18">${silhouette(INK, 20)}</g>`
     + silhouette('#fff', 16)
     + silhouette(INK, 8)
-    + `<g fill="none" stroke="${BODY}" stroke-linecap="round" stroke-linejoin="round"><path d="${LEGS}" stroke-width="10"/></g>`
-    + `<g fill="${BODY}">${toes}<ellipse cx="100" cy="120" rx="23" ry="46"/><path d="${HEAD}"/></g>`
-    + `<path d="M100 84 L100 160" stroke="${DARK}" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>`
-    + `<g fill="${SPOT}"><circle cx="89" cy="104" r="4"/><circle cx="111" cy="118" r="4"/><circle cx="90" cy="136" r="3.5"/><circle cx="110" cy="150" r="3"/><circle cx="100" cy="34" r="3.5"/></g>`
-    + EYES.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="10" fill="${EYE}"/>`).join('')
-    + (FACE_OF[mood] ?? FACE_OF.normal)
-    + '</svg>';
+    + `<g fill="none" stroke="${BODY}" stroke-linecap="round" stroke-linejoin="round"><path d="${G.legs}" stroke-width="6.5"/><path d="${G.toeLines}" stroke-width="2.2"/></g>`
+    + `<g fill="${BODY}">${pads}<path d="${G.body}"/><g transform="${G.head}"><path d="${HEAD}"/></g></g>`
+    + `<path d="${G.bands}" stroke="${DARK}" stroke-width="4" stroke-linecap="round"/>`
+    + `<path d="${G.spine}" fill="none" stroke="${DARK}" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>`
+    + `<g fill="${SPOT}">${G.spots.map(([c, r]) => `<circle cx="${G.r1(c[0])}" cy="${G.r1(c[1])}" r="${r}"/>`).join('')}</g>`
+    + `<g transform="${G.head}"><circle cx="-4" cy="-57" r="1.5" fill="${DARK}"/><circle cx="4" cy="-57" r="1.5" fill="${DARK}"/>${face}</g>`
+    + `</g>${extra}</svg>`;
 }
 
 const FAVICON = `data:image/svg+xml,${encodeURIComponent(gecko('normal', 32).replace('class="gecko "', 'xmlns="http://www.w3.org/2000/svg"'))}`;
@@ -116,11 +150,11 @@ font:inherit;font-weight:700;cursor:pointer;text-decoration:none;display:inline-
 .card.center .button{align-self:center}
 .status{padding:12px 16px;border-radius:12px;background:var(--soft);font-size:14px}.status.bad{background:var(--bad)}.status:empty{display:none}
 .gecko.alive .g-open{animation:g-open 6s infinite}.gecko.alive .g-blink{opacity:0;animation:g-blink 6s infinite}
-.gecko.alive .g-tail{transform-box:view-box;transform-origin:100px 160px;animation:g-sway 3.5s ease-in-out infinite alternate}
+.gecko.alive .g-all{transform-box:view-box;transform-origin:100px 140px;animation:g-sway 3.5s ease-in-out infinite alternate}
 .step.now .mark svg{animation:g-hop 1.4s ease-in-out infinite}
 @keyframes g-blink{0%,93%{opacity:0}94%,97%{opacity:1}98%,100%{opacity:0}}
 @keyframes g-open{0%,93%{opacity:1}94%,97%{opacity:0}98%,100%{opacity:1}}
-@keyframes g-sway{from{transform:rotate(-5deg)}to{transform:rotate(5deg)}}
+@keyframes g-sway{from{transform:rotate(-2.5deg)}to{transform:rotate(2.5deg)}}
 @keyframes g-hop{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
 header nav{margin-left:auto;display:flex;gap:16px;align-items:center;font-size:14px;color:var(--muted)}
 header .logo{padding:6px 12px 6px 8px;margin-left:-8px;border-radius:999px;transition:background-color .4s}header .logo:hover{background:var(--soft)}header .logo:hover .gecko{animation:g-hop .6s ease}
@@ -179,6 +213,29 @@ a.tile:hover{border-color:var(--fill)}.tile b{font-size:17px}.tile span{font-siz
 html.js{scroll-behavior:smooth}.doc section{scroll-margin-top:24px}
 .js .doc section{opacity:0;transform:translateY(18px);transition:opacity .9s ease,transform .9s cubic-bezier(.25,.8,.25,1)}
 .js .doc section.in{opacity:1;transform:none}
+.js .cover .beat2,.js .cover .lead{opacity:0}
+.js .cover.in .beat2{animation:beat .9s cubic-bezier(.25,.8,.25,1) 1.1s both}
+.js .cover.in .lead{animation:beat .9s cubic-bezier(.25,.8,.25,1) 1.9s both}
+@keyframes beat{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.cover h1 span{display:inline-block}
+.js .guard:not(.play) .a{opacity:0}
+.guard.play .a-grow{transform-box:fill-box;transform-origin:0 50%;animation:a-grow .55s cubic-bezier(.4,0,.2,1) var(--d) both}
+.guard.play .a-growy{transform-box:fill-box;transform-origin:50% 0;animation:a-growy .6s cubic-bezier(.4,0,.2,1) var(--d) both}
+.guard.play .a-pop{transform-box:fill-box;transform-origin:50% 50%;animation:a-pop .45s cubic-bezier(.3,1.4,.5,1) var(--d) both}
+.guard.play .a-fade{animation:a-fade .45s ease var(--d) both}
+.guard.play .a-lit{animation:a-lit .6s ease var(--d) both}
+.guard.play .a-pulse{animation:a-pulse .7s ease var(--d) both}
+@keyframes a-grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@keyframes a-growy{from{transform:scaleY(0)}to{transform:scaleY(1)}}
+@keyframes a-pop{0%{opacity:0;transform:scale(1.9)}100%{opacity:1;transform:scale(1)}}
+@keyframes a-fade{from{opacity:0}to{opacity:1}}
+@keyframes a-lit{from{stroke:var(--line);stroke-width:1.5}to{stroke:var(--fill);stroke-width:2.5}}
+@keyframes a-pulse{0%,100%{stroke-width:2.5}40%{stroke-width:5}}
+.guard.fade .a{animation:a-out .5s ease both}.guard.fade .a-lit{animation:a-unlit .5s ease both}
+@keyframes a-out{from{opacity:1}to{opacity:0}}
+@keyframes a-unlit{from{stroke:var(--fill);stroke-width:2.5}to{stroke:var(--line);stroke-width:1.5}}
+.js .guard.still .a,.js .guard.still .a-lit,.js .guard.still .a-pulse{animation:none;opacity:1}.js .guard.still .a-lit{stroke:var(--fill);stroke-width:2.5}
+.guard .replay{display:none}.js .guard .replay{display:block;margin:6px auto 0;font:inherit;font-size:13px;color:var(--link);background:none;border:0;cursor:pointer;text-decoration:underline}
 .day li,.promises div,.trial div{transition:transform .4s cubic-bezier(.25,.8,.25,1),box-shadow .4s}
 .day li:hover,.promises div:hover,.trial div:hover{transform:translateY(-3px);box-shadow:var(--shadow)}
 .techs{display:flex;flex-direction:column;gap:10px}
