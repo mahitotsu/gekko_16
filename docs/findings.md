@@ -414,7 +414,7 @@ R-2（動いている作業環境で VS Code を開き直す）と R-3（一時�
 |---|---|---|
 | T-1 | 招待からの初回ログイン | 合格。招待メールが届き、仮のパスワードでログインすると、パスワードの変更を求められた。変更の後、初期化のカードが出た。前の Cognito のセッションが残るブラウザでは、ログインから抜け出せなかった（下の「途中で直したこと」） |
 | T-2 | 名前を使い回したときの分離 | 合格。登録し直した alice のアクセスポイントは `/users/d7b4da08-…`（新しい sub）で、`/workspace` は空だった |
-| T-3 | 仲介の利用者の特定 | EFS の側は合格。仲介は、MicroVM の ID から alice と sub を決め、本人のアクセスポイント用の資格情報を返した。GitHub の側は未確認で、仲介は新しい sub のボールトに対して「未連携」を返した。連携し直して push する確認は、まだしていない |
+| T-3 | 仲介の利用者の特定 | 合格。仲介は、MicroVM の ID から alice と sub を決め、本人のアクセスポイント用の資格情報を返した。GitHub は、連携し直す前は新しい sub のボールトに対して「未連携」を返した。連携し直した後は「連携済み」を返し、作業環境のターミナルから clone と push が通った（2026-12-14） |
 | T-4 | 仲介の拒否 | 合格。仲介の Lambda を直接呼び、偽の呼び出し元を 4 通り試した。記録にない MicroVM、前のロール `gekko16-exec-alice`、形の違うセッション名、別のアカウントである。EFS と GitHub のパスで、すべて 403 だった |
 | T-5 | 他人の領域 | 合格（ポリシーシミュレーター）。マウント用のロールは、タグと同じアクセスポイントだけを許した。別のアクセスポイントとタグなしは implicitDeny だった |
 | T-6 | 起動の直後の競合 | 合格。2 回の起動とも、仲介の読み直しは 0 回で、マウントは 1 回目で通った（27.3 秒、13.7 秒） |
@@ -445,10 +445,9 @@ R-2（動いている作業環境で VS Code を開き直す）と R-3（一時�
   2. `delete` で消す。
   3. 同じ名前で招待し直す。
   4. 同じブラウザで「もう一度ログインする」を押す。
-- **T-3 の GitHub の側。** 連携し直して push できるかは、まだ確かめていない。
 
 ### 再現の手順
 1. `cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c githubClientId=<Client ID>` でデプロイする。
 2. `node edge/admin-user.mjs add <名前> <メール>` で招待し、招待メールから初回のログイン、初期化、起動まで進める。
-3. ワーカーの記録（`/gekko16/edge/worker` の `setup` と `run`）、仲介の記録（`/gekko16/edge/broker` の `broker-caller`）、ランチャーの記録（`/gekko16/microvm` の `mount` と `box log stream`）を確かめる。
+3. ワーカーの記録（`/gekko16/edge/worker` の `setup` と `run`）、仲介の記録（`/gekko16/edge/broker` の `broker-caller`（EFS）と `broker`（GitHub））、ランチャーの記録（`/gekko16/microvm` の `mount` と `box log stream`）を確かめる。
 4. T-4 は、仲介の Lambda を `lambda invoke` で直接呼び、`requestContext.authorizer.iam.userArn` に偽の ARN を入れる。
