@@ -2,8 +2,9 @@
 # Claude Code は Strands Box の中で動かす。外部の取得物は versions.env の SHA-256 で照らし合わせる。
 FROM public.ecr.aws/lambda/microvms:al2023-minimal
 
+# python3-botocore: efs-utils が、名前付きのプロファイルの credential_process を実行するのに使う（実験 12。awscli-2 の botocore はシステムの Python から使えない）
 RUN dnf install -y python3 tar gzip util-linux shadow-utils findutils procps-ng \
-        amazon-efs-utils git awscli-2 libstdc++ \
+        amazon-efs-utils python3-botocore git awscli-2 libstdc++ \
     && dnf clean all \
     && sed -i 's/^#region = us-east-1/region = ap-northeast-1/' /etc/amazon/efs/efs-utils.conf \
     && grep -q '^region = ap-northeast-1' /etc/amazon/efs/efs-utils.conf \
@@ -57,16 +58,20 @@ RUN useradd -m -u 1000 dev \
     && chown -R dev:dev /workspace /home/dev/.docker
 
 COPY box/ /opt/gekko16/box/
-COPY bin/box-claude bin/gekko16-github-token bin/git-credential-gekko16 /opt/gekko16/bin/
+COPY bin/box-claude bin/gekko16-github-token bin/git-credential-gekko16 bin/gekko16-efs-credentials /opt/gekko16/bin/
 COPY launcher.py /opt/gekko16/launcher.py
 COPY build/prefetch-vscode.sh /opt/gekko16/build/prefetch-vscode.sh
 COPY vscode/machine-settings.json /opt/gekko16/vscode/machine-settings.json
 COPY vscode/theme /opt/gekko16/vscode/theme
 COPY build/pack-vsix.py /opt/gekko16/build/pack-vsix.py
 # ターミナルの git が github.com の認証を求めたら、仲介からトークンを受け取る（実験 10）。ほかのホストには使わない
+# EFS のマウントは、実行ロールではなく、仲介が返すマウント用の資格情報で行う（実験 12）。efs-utils がプロファイルを読む
 RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/bin/gekko16-github-token /opt/gekko16/bin/git-credential-gekko16 \
-        /opt/gekko16/build/prefetch-vscode.sh \
+        /opt/gekko16/bin/gekko16-efs-credentials /opt/gekko16/build/prefetch-vscode.sh \
     && chmod -R go-w /opt/gekko16 \
+    && install -d -m 0700 /root/.aws \
+    && printf '[profile gekko16-efs]\ncredential_process = /opt/gekko16/bin/gekko16-efs-credentials\n' > /root/.aws/config \
+    && chmod 0600 /root/.aws/config \
     && git config --system credential.https://github.com.helper /opt/gekko16/bin/git-credential-gekko16
 
 # VS Code のサーバーを取得し、拡張を入れる。実行中は Microsoft のドメインに届かないので、ここで済ませる

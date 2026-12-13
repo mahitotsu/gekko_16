@@ -119,6 +119,16 @@ Cognito の ID トークンは、この表に入れていない。ID トーク�
 - **前提 2: 社内の IdP の利用者の身元が要る相手（パターン 6）は、まだない。** 出てきたら、IAM の信頼された身元の伝播（trusted identity propagation。セッションに人の身元を載せる IAM の機能）か、Cognito（または社内の IdP）のアクセストークンを作業環境に届ける方式を検討する。
 - **前提 3: Box のゲートウェイが、作業環境の中で資格情報を付ける唯一の場所である。** Box の仕様が変わり、Box の外で署名できなくなれば、方針 2 が成り立たない。
 
+### 前提 1 は見直している: 実行ロールを全員で共有する案
+利用者ごとの実行ロールは、利用者を足すたびに CDK のデプロイが要る。IAM のロールを動的に作る案は、権限の管理が CDK の外に出るので採らない。そこで、実行ロールを 1 つにして全員で共有する案を検討している。決定は、実験 12 を終えてから書く。
+
+共有する案では、利用者を次の 2 つで分ける。
+
+- **利用者の特定:** MicroVM が実行ロールを引き受けるとき、AWS（`lambda.amazonaws.com`）がセッション名 `Lambda-microvmsExecutor-<MicroVM の ID>` を付ける。中の処理はこの名前を選べない。自前の Lambda は、セッション名の MicroVM の ID を、worker の記録（MicroVM の ID → 利用者）と照らして利用者を決める。
+- **EFS の分離:** 実行ロールには EFS の権限を与えない。git の仲介 Lambda が、マウント用のロールをタグ `ap=<本人のアクセスポイント>` 付きで引き受け、15 分の資格情報を返す。マウント用のロールのポリシーは、タグと同じアクセスポイントだけを許す。
+
+共有する案の弱点は、ロールの ARN だけでは利用者を分けられないことである。ARN だけを受け取る相手（6 節の D のインターセプターなど）は、利用者を特定できなくなる。確かめた結果は、[実験 12](findings.md#実験-122026-12-13) にある。
+
 ## 6. GitHub MCP は、中継の Lambda で利用者を特定し、同じボールトのトークンを使う
 GitHub MCP（パターン 5）は、5 節の方針 6 の形で作る。新しく MCP の中継の Lambda を作り、関数 URL を IAM 認証で守る。中継の Lambda は、次のことを受け持つ。
 
@@ -140,9 +150,9 @@ git の仲介 Lambda と中継の Lambda は、同じボールトの、同じ利
 | A | Gateway の HTTP パススルーのターゲット（MCP として解釈せず、HTTP をそのまま転送する種類）にする。外向きの認証には、呼び出し元の IAM の資格情報（`CALLER_IAM_CREDENTIALS`）を使う | Gateway が呼び出し元の身元で署名し直すので、中継の Lambda は今の仲介 Lambda と同じ方法で ARN を読める（推定） | 関数 URL から見た呼び出し元が、実行ロールの ARN になるか。Box が `aws://` で Gateway（`bedrock-agentcore`）への署名を付けられるか |
 | B | Gateway を置かず、Box から中継の Lambda を直接呼ぶ | 実行ロールの署名を、そのまま関数 URL が検証する | Box が `aws://` で関数 URL（`lambda`）への署名を付けられるか |
 | C | B で、Box が署名を付けられないときは、署名を付ける小さな中継を Box の外に置く | B と同じ | なし（Box の外のプロセスが実行ロールで署名する） |
-| D | Gateway のインターセプター（Gateway が要求の前後に呼ぶ Lambda）で利用者を特定し、Lambda ターゲットに渡す | インターセプターは、IAM で検証した呼び出し元のロールの ARN を受け取れる（文書に記載） | インターセプターが書き換えた本文が、Lambda ターゲットに届くか |
+| D | Gateway のインターセプター（Gateway が要求の前後に呼ぶ Lambda）で利用者を特定し、Lambda ターゲットに渡す | インターセプターは、IAM で検証した呼び出し元のロールの ARN を受け取れる（文書に記載）。セッション名は含まないので、実行ロールを共有すると利用者を分けられない | インターセプターが書き換えた本文が、Lambda ターゲットに届くか |
 
-A の `CALLER_IAM_CREDENTIALS` は、Gateway の入口を IAM（`AWS_IAM`）か、署名の検証だけ（`AUTHENTICATE_ONLY`）にしたときだけ使える。出典は [HTTP passthrough targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-passthrough.html) と [Specify the authorization type](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-building-adding-targets-authorization.html) である。D は、Lambda がインターセプターとターゲットの 2 つになり、ツールの定義（引数の形）を GitHub の一覧から写して持つ必要がある。そのため最後に置いた。
+A の `CALLER_IAM_CREDENTIALS` は、Gateway の入口を IAM（`AWS_IAM`）か、署名の検証だけ（`AUTHENTICATE_ONLY`）にしたときだけ使える。出典は [HTTP passthrough targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-passthrough.html) と [Specify the authorization type](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-building-adding-targets-authorization.html) である。呼び出し元の IAM の資格情報を引き継げるのは、HTTP パススルーと AgentCore Runtime のターゲットだけである。MCP サーバー型と Lambda のターゲットは、`CALLER_IAM_CREDENTIALS` を使えない（[Set up outbound authorization for your gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-outbound-auth.html) の表）。そのため、MCP サーバー型のターゲットで利用者を区別するには、D のインターセプターに頼るしかない。D は、Lambda がインターセプターとターゲットの 2 つになり、ツールの定義（引数の形）を GitHub の一覧から写して持つ必要がある。そのため最後に置いた。
 
 ## 7. 退けた案
 次の 4 案は、方針と合わないか、手間に見合わないので退けた。
@@ -161,6 +171,12 @@ A の `CALLER_IAM_CREDENTIALS` は、Gateway の入口を IAM（`AWS_IAM`）か�
 | Box の `[mcp.*]` が、`aws://` で Gateway（`bedrock-agentcore`）か関数 URL（`lambda`）への署名を付けられるか | Box の設定を書き、Claude Code の `/mcp` でつながるかを見る | 6 節の C に進む |
 | Box の今の版で、`mcp:call` のポリシーを使えるか | ポリシーで 1 つのツールを拒否し、Box の判定記録に残るかを見る | ツールの判定は、中継の Lambda だけになる |
 | 実行ロールが、STS の `GetWebIdentityToken` で JWT を得られるか | アカウントで有効にした後に、作業環境から呼ぶ。有効にするのは、パターン 4 の相手が出てきたとき | パターン 4 の相手に、別の方式が要る |
+
+実行ロールを共有する案（[5 節](#5-推奨はiam-を起点にし外部へは変換して渡す)）の前提は、実験 12 で次のとおり確かめた。
+
+- 実行ロールのセッション名は、`Lambda-microvmsExecutor-` に MicroVM の ID の先頭 40 文字を続けたものだった。64 文字の上限で末尾が切れるが、worker の記録との前方一致で 1 つに決まった。
+- タグの条件（`${aws:PrincipalTag/ap}`）で、本人のアクセスポイントだけを許せた。IAM のポリシーのシミュレーターで、他人のアクセスポイントとタグなしは拒否された。本物のマウントも、仲介の資格情報で通った。
+- 資格情報の更新（15 分ごと）と、一時停止からの再開は、まだ確かめている。
 
 アカウントの設定を変える操作（`EnableOutboundWebIdentityFederation`）と、試験用のリソースを作る操作は、行う前に利用者の許可を得る。
 

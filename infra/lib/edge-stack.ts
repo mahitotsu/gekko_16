@@ -26,6 +26,7 @@ export interface EdgeStackProps extends StackProps {
   readonly connectorArn: string;
   readonly executionRoleArns: string[];
   readonly secretsKeyArn: string;
+  readonly fileSystemArn: string;
   // 試験のときだけ縮める（E-11）。既定は 3600 秒と 45 分
   readonly idleSeconds?: number;
   readonly refreshMinutes?: number;
@@ -439,7 +440,39 @@ export class EdgeStack extends Stack {
         ...common, functionName: 'gekko16-github-broker', handler: 'broker.handler', timeout: Duration.seconds(10),
         logGroup: brokerLogs, environment: { ...common.environment, ACCOUNT_ID: Aws.ACCOUNT_ID },
       });
-      broker.addToRolePolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER)] }));
+      broker.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER), param('/gekko16/users/*/config')],
+      }));
+      // ---- EFS のマウント用のロール（実験 12）。仲介だけが、タグ ap（本人のアクセスポイントの ID）と
+      //      SourceIdentity（利用者名）を付けて引き受ける。権限は、タグと同じアクセスポイント経由のマウントと書き込みだけ
+      const mountRole = new iam.Role(this, 'EfsMountRole', {
+        roleName: 'gekko16-efs-mount',
+        assumedBy: new iam.ArnPrincipal(broker.role!.roleArn),
+        description: 'gekko16: mounts only the access point named by the session tag ap',
+        maxSessionDuration: Duration.hours(1),
+      });
+      mountRole.assumeRolePolicy!.addStatements(new iam.PolicyStatement({
+        principals: [new iam.ArnPrincipal(broker.role!.roleArn)],
+        actions: ['sts:TagSession'],
+        conditions: { 'ForAllValues:StringEquals': { 'aws:TagKeys': ['ap'] }, StringLike: { 'aws:RequestTag/ap': 'fsap-*' } },
+      }), new iam.PolicyStatement({
+        principals: [new iam.ArnPrincipal(broker.role!.roleArn)],
+        actions: ['sts:SetSourceIdentity'],
+      }));
+      mountRole.addToPolicy(new iam.PolicyStatement({
+        actions: ['elasticfilesystem:ClientMount', 'elasticfilesystem:ClientWrite'],
+        resources: [props.fileSystemArn],
+        conditions: {
+          StringEquals: {
+            'elasticfilesystem:AccessPointArn':
+              `arn:${Aws.PARTITION}:elasticfilesystem:${Aws.REGION}:${Aws.ACCOUNT_ID}:access-point/\${aws:PrincipalTag/ap}`,
+          },
+        },
+      }));
+      broker.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['sts:AssumeRole', 'sts:TagSession', 'sts:SetSourceIdentity'], resources: [mountRole.roleArn],
+      }));
+      broker.addEnvironment('EFS_MOUNT_ROLE_ARN', mountRole.roleArn);
       for (const st of identityStatements) broker.addToRolePolicy(st);
       const brokerUrl = broker.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
       // 実行ロールは、仲介を呼べるだけ。AgentCore Identity の権限は持たない。

@@ -121,6 +121,27 @@ def keep_dockerd():
         time.sleep(2)
 
 
+WATCHDOG = "/usr/bin/amazon-efs-mount-watchdog"
+
+
+def keep_watchdog():
+    """efs-utils の watchdog を起動し、落ちたら起動し直す（実験 12）。
+    mount.efs は、PID 1 の名前で init の仕組みを見分けて watchdog を起動する。PID 1 はこのランチャー（python3）なので、
+    自分では起動しない。watchdog は、EFS の IAM 認証の証明書を、資格情報の期限の前に作り直す。
+    資格情報は、プロファイル gekko16-efs（/root/.aws/config）から読むので、HOME を root に固定する。"""
+    if not os.path.exists(WATCHDOG):
+        log(f"watchdog: {WATCHDOG} がない")
+        return
+    env = dict(os.environ, HOME="/root")
+    while True:
+        started = time.time()
+        p = subprocess.Popen([WATCHDOG], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        log(f"watchdog: started pid={p.pid}")
+        code = p.wait()
+        log(f"watchdog: exited with {code} after {time.time() - started:.1f}s")
+        time.sleep(10)
+
+
 def serve_web_ready(timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -146,9 +167,12 @@ def mount_efs(fs, ap):
     with LOCK:
         STATE["mount"] = "mounting"
     started = time.time()
+    # 資格情報は、プロファイル gekko16-efs（仲介が返すマウント用の資格情報）から読む（実験 12）。
+    # efs-utils と efs-proxy は ~/.aws/config を読むので、HOME を root に固定する
+    env = dict(os.environ, HOME="/root")
     p = subprocess.run(
-        ["mount", "-t", "efs", "-o", f"tls,iam,accesspoint={ap}", f"{fs}:/", WORKSPACE],
-        capture_output=True, text=True, timeout=120,
+        ["mount", "-t", "efs", "-o", f"tls,iam,awsprofile=gekko16-efs,accesspoint={ap}", f"{fs}:/", WORKSPACE],
+        capture_output=True, text=True, timeout=120, env=env,
     )
     ok = p.returncode == 0 and is_mounted()
     with LOCK:
@@ -257,5 +281,6 @@ if __name__ == "__main__":
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     threading.Thread(target=keep_serve_web, daemon=True).start()
     threading.Thread(target=keep_dockerd, daemon=True).start()
+    threading.Thread(target=keep_watchdog, daemon=True).start()
     log("hooks on 9000")
     ThreadingHTTPServer(("0.0.0.0", 9000), Hooks).serve_forever()

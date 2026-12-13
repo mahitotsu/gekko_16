@@ -346,3 +346,49 @@ R-2（動いている作業環境で VS Code を開き直す）と R-3（一時�
 3. 出力の `GithubCallbackUrl` を App の Callback URL に登録し、Secrets Manager の `gekko16/github-app` に App のシークレットを入れる。
 4. 設定の画面で連携し、作業環境の Claude Code に push を頼む。仲介の記録（`/gekko16/edge/broker`）で、受け渡しを確かめる。
 
+
+## 実験 12（2026-12-13）
+実行ロールを全員で共有する形に移れるかを、移る前に確かめた。共有ロールでは、IAM のロール名で利用者を見分けられない。そこで、2 つの代わりを試した。
+- 利用者は、AWS が付けるセッション名から決める。
+- EFS は、仲介が返す本人のアクセスポイント用の資格情報でマウントする。
+
+この実験では、ロールはまだ利用者ごとのままである。
+
+### 条件
+- **マウント用のロール:** `gekko16-efs-mount` を作った。
+  - 引き受けられるのは仲介の Lambda だけで、付けられるタグはキー `ap` だけにした。
+  - 権限は、`elasticfilesystem:AccessPointArn` がタグ `ap` と同じアクセスポイントのときの、マウントと書き込みだけである（[edge-stack.ts](../infra/lib/edge-stack.ts)）。
+- **仲介:** パス `/efs` を足した（[broker.mjs](../edge/app/broker.mjs)）。
+  - 呼び出し元の実行ロールで利用者を決め、その人のアクセスポイントの ID をタグ `ap` に入れる。SourceIdentity も利用者名にして、マウント用のロールを 15 分だけ引き受ける。
+  - 返すのは、`credential_process` の形の資格情報である。
+- **実行ロール:** EFS の権限を外した。マウントが通れば、仲介の資格情報を使った証拠になる。
+- **作業環境:** イメージ 14.0。
+  - root のプロファイル `gekko16-efs` の `credential_process` に、仲介を呼ぶスクリプトを置いた（[image/bin/](../image/bin/)）。
+  - マウントのオプションに `awsprofile=gekko16-efs` を足した（[launcher.py](../image/launcher.py)）。
+- **利用者:** alice。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| S-1 | セッション名から、MicroVM と利用者を一意に引けるか | 合格。セッション名は `Lambda-microvmsExecutor-` と、MicroVM の ID の先頭 40 文字だった（上限の 64 文字で、末尾の 4 文字が切れる）。worker の記録の ID と前方一致で 1 つに決まる |
+| S-2 | タグの条件で、本人のアクセスポイントだけに絞れるか | 合格（ポリシーシミュレーター）。タグと同じアクセスポイントは allowed、別のアクセスポイントとタグなしは implicitDeny だった |
+| S-3-1 | 仲介の資格情報でマウントできるか | 合格。マウントに 22 秒かかり、今までの作業ファイルが見えた。仲介は `/efs` で 2 回、本人のアクセスポイント用の資格情報を返した |
+| S-3-2 | 記録に、誰のマウントかが残るか | 合格。CloudTrail の `AssumeRole` に、SourceIdentity=alice と、タグ `ap` が残った |
+| S-3-3 | 資格情報の期限（15 分）を越えても書き込めるか | 接続が続く限りは書けた。1 分ごとの追記が 78 分続いた。CloudTrail の `AssumeRole` は、マウントのときの 2 件だけで、資格情報は一度も更新されなかった。資格情報が切れた後に接続を張り直せるかは、確かめていない |
+| S-3-4 | 一時停止の後、再開でマウントし直せるか | 合格（イメージ 15.0）。一時停止は約 1 時間に及び、資格情報はその間に切れた。再開のときランチャーはマウントが切れていると判定し、仲介の新しい資格情報で 3.7 秒でマウントし直した。利用者のファイルはそのまま見え、再開の後の追記（12:38:52 UTC）も通った |
+
+### 途中で直したこと
+- **イメージ 13.0 では、マウントに失敗した。** efs-utils（AL2023 の 4.0.1）は、名前付きのプロファイルの `credential_process` を、システムの Python の botocore でしか実行しない。awscli-2 の botocore は、システムの Python から使えない。`python3-botocore` を足した 14.0 で通った。失敗している間、/workspace にはイメージの中の空のフォルダが見えた。EFS のデータは無事だった。
+
+### ほかに分かったこと
+- **セッション名は、MicroVM の中からは変えられない。** 実行ロールを引き受けるのは `lambda.amazonaws.com` で、SourceIdentity とセッションタグは付かない。
+- **efs-utils の watchdog は、どの MicroVM でも起動していなかった（12-10 から）。** watchdog は、PID 1 のプロセス名で init の仕組みを見分ける。MicroVM の PID 1 はランチャー（python3）なので、見分けられない。
+  - EFS の IAM 認証は、TLS のクライアント証明書に SigV4 の署名を埋めて行う。watchdog は、資格情報が切れる 5 分前に、この証明書を作り直す。
+  - watchdog がないと、資格情報が切れた後に接続が張り直されたとき、認証に失敗する見込みである（推定。efs-utils 4.0.1 のソースによる）。
+  - 資格情報を 15 分にしたことで、この問題に当たる窓が広がった。
+  - イメージ 15.0 で、ランチャーが watchdog を自分で起動するようにした。CloudTrail には、gekko16-efs-mount の `AssumeRole`（SourceIdentity=alice）が、10 分ごとに 2 件ずつ残った。時刻は 10:33、10:43、10:53 UTC である。watchdog が資格情報を取り直していると読める。
+
+### 再現の手順
+1. `cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c users=<利用者名,…> -c githubClientId=<Client ID>` でデプロイする。
+2. 利用者の MicroVM を終了させ、開き直して新しいイメージで起動する。
+3. 起動のログ（`/gekko16/microvm` の `launcher: mount`）、仲介の記録（`/gekko16/edge/broker` の `efs-credentials`）、CloudTrail の `AssumeRole`（`gekko16-efs-mount`）を確かめる。

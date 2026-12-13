@@ -35,6 +35,7 @@ new EdgeStack(app, 'Gekko16Edge', {
   connectorArn: workspace.connectorArn,
   executionRoleArns: workspace.executionRoleArns,
   secretsKeyArn: workspace.secretsKeyArn,
+  fileSystemArn: workspace.fileSystemArn,
   idleSeconds: num('idleSeconds'),
   refreshMinutes: num('refreshMinutes'),
   // GitHub との連携（実験 10）。GitHub App の Client ID（秘密ではない）。-c githubClientId=<Client ID>

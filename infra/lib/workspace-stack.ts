@@ -43,6 +43,8 @@ export class WorkspaceStack extends Stack {
   public readonly executionRoleArns: string[];
   // 利用者の秘密（claude.ai のトークン、GitHub の PAT）を暗号化する鍵。入口の ID プールのロールが、これで書く
   public readonly secretsKeyArn: string;
+  // 作業領域の EFS。入口のスタックの、マウント用のロール（実験 12）が使う
+  public readonly fileSystemArn: string;
 
   constructor(scope: Construct, id: string, props: WorkspaceStackProps) {
     super(scope, id, props);
@@ -261,12 +263,8 @@ export class WorkspaceStack extends Stack {
         posixUser: { uid: '1000', gid: '1000' },
         createAcl: { ownerUid: '1000', ownerGid: '1000', permissions: '750' },
       });
-      const role = execRoles.get(user)!;
-      const efsActions = ['elasticfilesystem:ClientMount', 'elasticfilesystem:ClientWrite'];
-      const viaAp = { StringEquals: { 'elasticfilesystem:AccessPointArn': ap.accessPointArn } };
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: efsActions, resources: [fileSystem.fileSystemArn], conditions: viaAp,
-      }));
+      // 実行ロールには EFS の権限を与えない（実験 12）。マウントは、仲介が返すマウント用のロールの資格情報で行う。
+      // マウント用のロールは、タグ ap と同じアクセスポイント経由だけを許す（edge-stack.ts）
       accessPoints.set(user, ap);
     }
 
@@ -430,6 +428,7 @@ export class WorkspaceStack extends Stack {
     this.connectorArn = connector.attrArn;
     this.executionRoleArns = props.users.map((u) => execRoles.get(u)!.roleArn);
     this.secretsKeyArn = secretsKey.keyArn;
+    this.fileSystemArn = fileSystem.fileSystemArn;
 
     new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
     new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });
