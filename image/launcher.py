@@ -28,6 +28,7 @@ VERSIONS = "/opt/gekko16/versions.env"
 USER = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 FS_ID = re.compile(r"^fs-[0-9a-f]{8,40}$")
 AP_ID = re.compile(r"^fsap-[0-9a-f]{8,40}$")
+SUB = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 REGION = re.compile(r"^[a-z]{2}-[a-z]+-[0-9]$")
 
 DOCKERD_LOG = "/var/log/dockerd.log"
@@ -163,23 +164,46 @@ def is_mounted():
         return False
 
 
+MOUNT_ATTEMPTS = 3
+
+
 def mount_efs(fs, ap):
     with LOCK:
         STATE["mount"] = "mounting"
-    started = time.time()
     # 資格情報は、プロファイル gekko16-efs（仲介が返すマウント用の資格情報）から読む（実験 12）。
-    # efs-utils と efs-proxy は ~/.aws/config を読むので、HOME を root に固定する
+    # efs-utils と efs-proxy は ~/.aws/config を読むので、HOME を root に固定する。
+    # 起動の直後は、ワーカーが MicroVM の記録を書く前で、仲介が断ることがある（実験 13）。仲介も待つが、ここでも 3 回まで試す
     env = dict(os.environ, HOME="/root")
-    p = subprocess.run(
-        ["mount", "-t", "efs", "-o", f"tls,iam,awsprofile=gekko16-efs,accesspoint={ap}", f"{fs}:/", WORKSPACE],
-        capture_output=True, text=True, timeout=120, env=env,
-    )
-    ok = p.returncode == 0 and is_mounted()
+    ok = False
+    for attempt in range(1, MOUNT_ATTEMPTS + 1):
+        started = time.time()
+        p = subprocess.run(
+            ["mount", "-t", "efs", "-o", f"tls,iam,awsprofile=gekko16-efs,accesspoint={ap}", f"{fs}:/", WORKSPACE],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+        ok = p.returncode == 0 and is_mounted()
+        log(f"mount {fs} {ap}: attempt={attempt} exit={p.returncode} mounted={ok} seconds={time.time() - started:.1f}")
+        if p.stderr:
+            log("mount stderr:", p.stderr[-2000:])
+        if ok:
+            break
+        time.sleep(5)
     with LOCK:
         STATE["mount"] = "mounted" if ok else "failed"
-    log(f"mount {fs} {ap}: exit={p.returncode} mounted={ok} seconds={time.time() - started:.1f}")
-    if p.stderr:
-        log("mount stderr:", p.stderr[-2000:])
+
+
+BOX_LOG_GROUP = "/gekko16/box"
+
+
+def ensure_box_log_stream(stream, region):
+    """Box の判定記録のストリーム（名前は <利用者名>/<Cognito の sub>）を作る。実行ロールは全員で共有なので、CDK では作らない。
+    sub を入れるのは、同じ名前で登録し直した人の記録を、前の人の記録と混ぜないため（実験 13）。"""
+    p = subprocess.run(
+        ["aws", "logs", "create-log-stream", "--region", region, "--log-group-name", BOX_LOG_GROUP, "--log-stream-name", stream],
+        capture_output=True, text=True, timeout=30,
+    )
+    exists = "ResourceAlreadyExistsException" in (p.stderr or "")
+    log(f"box log stream {stream}: exit={p.returncode} exists={exists}")
 
 
 def check_mount():
@@ -231,12 +255,14 @@ def on_run(body):
         log("run: no runHookPayload; EFS is not mounted")
         return
     user, fs, ap = payload.get("user", ""), payload.get("fileSystemId", ""), payload.get("accessPointId", "")
+    sub = payload.get("sub", "")
     region = payload.get("region", "ap-northeast-1")
-    if not (USER.match(user) and FS_ID.match(fs) and AP_ID.match(ap) and REGION.match(region)):
+    if not (USER.match(user) and SUB.match(sub) and FS_ID.match(fs) and AP_ID.match(ap) and REGION.match(region)):
         log("run: payload rejected (format)")
         return
     session = {
         "user": user,
+        "sub": sub,
         "region": region,
         "microvmId": microvm_id,
         "fileSystemId": fs,
@@ -252,6 +278,7 @@ def on_run(body):
         STATE["session"] = session
     log(f"run: user={user} fs={fs} ap={ap}")
     threading.Thread(target=mount_efs, args=(fs, ap), daemon=True).start()
+    threading.Thread(target=ensure_box_log_stream, args=(f"{user}/{sub}", region), daemon=True).start()
 
 
 class Hooks(BaseHTTPRequestHandler):

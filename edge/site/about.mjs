@@ -128,7 +128,7 @@ ${fig('architecture.svg', '構成の全体図。入口、MicroVM の中の構成
 <tr><td>AI の隔離</td><td>Strands Box（プレビュー版）</td></tr>
 <tr><td>推論</td><td>Amazon Bedrock（Claude。日本国内で推論）</td></tr>
 <tr><td>出口</td><td>VPC_EGRESS コネクタ（公開 IP 1 つ）、Route 53 Resolver DNS Firewall</td></tr>
-<tr><td>作業ディレクトリ</td><td>Amazon EFS（利用者ごとのアクセスポイント）</td></tr>
+<tr><td>作業ディレクトリ</td><td>Amazon EFS（アカウントごとのアクセスポイント）</td></tr>
 <tr><td>GitHub との連携</td><td>GitHub App、Amazon Bedrock AgentCore Identity、Lambda（仲介）</td></tr>
 <tr><td>記録</td><td>CloudWatch Logs、CloudTrail</td></tr>
 </tbody></table>`);
@@ -139,7 +139,7 @@ const TECH_ENTRY = tech('入口: 本人の作業環境にだけ届く', 'CloudFr
 <ol>
 <li><b>利用者を決める:</b> CloudFront Functions が、署名付きのクッキー（利用者名、期限、HMAC）だけで利用者を決めます。署名が合わなければ、要求は MicroVM に届きません。</li>
 <li><b>行き先を引く:</b> KeyValueStore から本人の MicroVM のエンドポイントとトークンを引き、行き先を差し替えて中継します。利用者が送った同じ名前のヘッダーは捨てます。</li>
-<li><b>起動とトークンの更新:</b> ワーカーの Lambda が、SQS FIFO の指示を利用者ごとに順に処理し、MicroVM を起動か再開します。トークンは 45 分ごとに発行し直します。</li>
+<li><b>初期化、起動、トークンの更新:</b> ワーカーの Lambda が、SQS FIFO の指示を利用者ごとに順に処理し、作業ディレクトリを用意し、MicroVM を起動か再開します。トークンは 45 分ごとに発行し直します。</li>
 </ol>
 ${fig('entry.svg', '入口の仕組み。CloudFront が、画面の Lambda、CloudFront Functions、S3 に要求を分ける', '入口の仕組み。VS Code（/code/）だけが MicroVM へ中継される')}
 ${fig('seq-assign.svg', '作業環境の割り当ての流れ。行き先がなければ起動待ちの画面へ送り、ワーカーが MicroVM を起動して KVS に書く', '作業環境の割り当て（起動・再開）の流れ')}
@@ -161,29 +161,29 @@ ${fig('seq-egress.svg', 'AI の通信を判定する流れ。許可した要求�
 
 const TECH_SECRET = tech('トークンは、AI にも他の人にも見えない', 'GitHub App と AgentCore Identity', `
 <p>Claude の推論は Amazon Bedrock で行い、作業環境の実行ロールで署名します。このため、Claude の API キーはありません。GitHub は、設定の画面の「GitHub と連携する」を押して、GitHub で許可するだけです。開発者がトークンを発行したり、貼り付けたりすることはありません。</p>
-${fig('seq-github-link.svg', 'GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の実行ロールの本人の分だけを返す', 'GitHub との連携と、トークンの取り出しの流れ')}
+${fig('seq-github-link.svg', 'GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の MicroVM の本人の分だけを返す', 'GitHub との連携と、トークンの取り出しの流れ')}
 <ul>
 <li><b>短命で範囲が狭い:</b> GitHub App のトークンは 8 時間で切れ、AWS が自動で更新します。触れるのは、App を入れたリポジトリだけです。開発者は、GitHub の設定でいつでも取り消せます。</li>
-<li><b>本人の分しか渡らない:</b> トークンは AgentCore Identity に開発者ごとに置きます。作業環境は、仲介の Lambda から受け取ります。仲介は、呼び出し元の実行ロールで開発者を決めます。作業環境の権限では、AgentCore Identity を直接は呼べないことを確かめました。</li>
+<li><b>本人の分しか渡らない:</b> トークンは AgentCore Identity に開発者ごとに置きます。作業環境は、仲介の Lambda から受け取ります。仲介は、呼び出し元の MicroVM から開発者を決めます。作業環境の権限では、AgentCore Identity を直接は呼べないことを確かめました。</li>
 <li><b>AI には偽の値:</b> Box の中の AI に見えるのは偽の値で、Box の外のゲートウェイが github.com への要求にだけ本物を付けます。以前の方式（個人のトークン）で確かめました。今の GitHub App の連携では、まだ確かめていません。</li>
 <li><b>管理者は例外:</b> AgentCore Identity の権限を持つ管理者は、トークンを取り出せる見込みです（未確認）。</li>
 </ul>`);
 
-const TECH_ISOLATION = tech('利用者どうしを分ける', '1 人 1 台と、利用者ごとの権限', `
+const TECH_ISOLATION = tech('利用者どうしを分ける', '1 人 1 台と、本人の分だけを渡す仲介', `
 <ul>
 <li><b>仮想マシンで分ける:</b> 作業環境は 1 人 1 台の MicroVM です。AI が環境を壊しても、ほかの利用者には及びません。</li>
-<li><b>権限で分ける:</b> 実行ロールを利用者ごとに作り、利用者名のタグを付けます。届くのは本人のトークン、記録、作業ディレクトリだけです。</li>
-<li><b>作業ディレクトリを分ける:</b> EFS に利用者ごとのアクセスポイントを作り、IAM 認可と TLS を必須にします。</li>
+<li><b>MicroVM で本人を見分ける:</b> 仲介の Lambda が、AWS が保証する MicroVM の ID から本人を決めます。渡すのは、本人のトークンと作業ディレクトリだけです。</li>
+<li><b>作業ディレクトリを分ける:</b> EFS にアカウントごとのアクセスポイントを作り、IAM 認可と TLS を必須にします。同じ名前で登録し直しても、前の人の分には届きません。</li>
 <li><b>AWS の権限を配らない:</b> 開発者は Cognito の利用者としてログインし、IAM の利用者もロールも持ちません。</li>
 </ul>
 <p>2 人で同時に使い、次を確かめました。一方から他方のファイルは見えません。他人のログイン情報を流用したり、要求を書き換えたりしても、他人の環境には接続できません。他人のトークンの取り出し、記録の読み取り、作業ディレクトリのマウントは、どれも拒否されました。</p>`);
 
 const TECH_LOGS = tech('誰が何をしたかを辿る', '4 つの記録', `
-<p>実行ロールを利用者ごとに分け、記録に利用者名を入れます。</p>
+<p>MicroVM と利用者の対応を記録し、記録に利用者名を入れます。</p>
 <table><thead><tr><th>記録</th><th>分かること</th><th>利用者の辿り方</th></tr></thead><tbody>
-<tr><td>Strands Box の判定記録</td><td>AI の通信と操作の許可・拒否、当たったルール</td><td>利用者ごとのログストリーム</td></tr>
-<tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動</td><td>SourceIdentity、ロール名、タグ</td></tr>
-<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（設定はこれから）</td><td>利用者ごとの実行ロール</td></tr>
+<tr><td>Strands Box の判定記録</td><td>AI の通信と操作の許可・拒否、当たったルール</td><td>アカウントごとのログストリーム</td></tr>
+<tr><td>CloudTrail</td><td>AWS の操作、作業環境の起動</td><td>SourceIdentity、MicroVM の ID</td></tr>
+<tr><td>Bedrock の呼び出しログ</td><td>モデルの呼び出し（設定はこれから）</td><td>MicroVM の ID</td></tr>
 <tr><td>DNS Firewall のログ</td><td>名前解決と、止めたドメイン</td><td>辿れない（出口を共有するため）</td></tr>
 </tbody></table>
 <p class="src">Box の文書は、MicroVM の中に残る記録を改ざん防止の監査ログではないとしています。このため、判定記録は CloudWatch Logs へすぐ送ります。作業環境の起動は、CloudTrail のデータイベントを有効にしたときだけ残ります。</p>`);

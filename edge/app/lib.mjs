@@ -1,8 +1,11 @@
 // 画面の Lambda（web.mjs）とワーカー（worker.mjs）が共有する部品。
 // 設定は SSM の /gekko16/edge/config（CDK が書く）、署名の鍵は /gekko16/edge/session-key（setup-key.mjs が書く）。
+// 利用者と MicroVM の記録は DynamoDB に置く（実験 13）。
 import crypto from 'node:crypto';
 import '@aws-sdk/signature-v4a';
-import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
+import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import {
   CloudFrontKeyValueStoreClient, DescribeKeyValueStoreCommand, GetKeyCommand, UpdateKeysCommand,
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
@@ -12,6 +15,7 @@ export const SESSION_COOKIE = 'gekko16s';
 export const SESSION_SECONDS = 8 * 3600;
 
 export const ssm = new SSMClient({});
+const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
 const kvs = new CloudFrontKeyValueStoreClient({ region: 'us-east-1' });
 
 let cachedConfig;
@@ -158,26 +162,131 @@ export async function verifyLogin(value) {
   return { state, verifier };
 }
 
-// 利用者ごとの状態（MicroVM の ID と段階）。SSM の標準のパラメータに置く。秘密は入れない
-export function stateParameter(user) {
-  return `/gekko16/users/${user}/microvm`;
+// ---- 利用者の表（DynamoDB の gekko16-users）。秘密は入れない
+//   member        … Cognito のグループ workspace の一員か。ログインのたびに、ID トークンの cognito:groups から書く
+//   sub           … Cognito がアカウントごとに振る ID。EFS のパスとボールトの鍵に使う。名前を使い回しても、前の人のデータに届かない
+//   setup         … 初期化の状態（none / running / ready / error）。ready のときだけ、MicroVM を起動できる
+//   accessPointId … 初期化でワーカーが作った、本人の EFS のアクセスポイント
+//   vm            … MicroVM の ID と段階（起動待ちの画面が読む）
+export async function getUser(user) {
+  const { usersTable } = await config();
+  return (await ddb.send(new GetCommand({ TableName: usersTable, Key: { user }, ConsistentRead: true }))).Item ?? null;
 }
 
-export async function readState(user) {
+export const SUB = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// ログインのたびに書く。表の sub が今のアカウントと違えば（同じ名前で登録し直した）、初期化からやり直させる
+export async function recordLogin(user, member, sub) {
+  if (!SUB.test(sub ?? '')) throw new Error('sub の形が正しくない');
+  const { usersTable } = await config();
+  const values = { ':m': member, ':t': new Date().toISOString(), ':s': sub };
   try {
-    const r = await ssm.send(new GetParameterCommand({ Name: stateParameter(user) }));
-    return JSON.parse(r.Parameter.Value);
+    await ddb.send(new UpdateCommand({
+      TableName: usersTable, Key: { user },
+      UpdateExpression: 'SET #m = :m, lastLoginAt = :t, #s = :s, setup = if_not_exists(setup, :none)',
+      ConditionExpression: 'attribute_not_exists(#s) OR #s = :s',
+      ExpressionAttributeNames: { '#m': 'member', '#s': 'sub' },
+      ExpressionAttributeValues: { ...values, ':none': 'none' },
+    }));
   } catch (e) {
-    if (e.name === 'ParameterNotFound') return null;
+    if (e.name !== 'ConditionalCheckFailedException') throw e;
+    await ddb.send(new UpdateCommand({
+      TableName: usersTable, Key: { user },
+      UpdateExpression: 'SET #m = :m, lastLoginAt = :t, #s = :s, setup = :none REMOVE accessPointId, vm',
+      ExpressionAttributeNames: { '#m': 'member', '#s': 'sub' },
+      ExpressionAttributeValues: { ...values, ':none': 'none' },
+    }));
+    log({ event: 'login-new-account', user });
+  }
+}
+
+// 初期化の状態を書く。fields は setup と、あれば accessPointId と why
+export async function writeSetup(user, fields) {
+  const { usersTable } = await config();
+  const names = {};
+  const values = { ':t': new Date().toISOString() };
+  const sets = ['setupAt = :t'];
+  for (const [k, v] of Object.entries(fields)) {
+    names[`#${k}`] = k;
+    values[`:${k}`] = v;
+    sets.push(`#${k} = :${k}`);
+  }
+  await ddb.send(new UpdateCommand({
+    TableName: usersTable, Key: { user },
+    UpdateExpression: `SET ${sets.join(', ')}`, ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+  }));
+}
+
+// 初期化中のまま、この時間を過ぎたら、止まったものとみなす（ワーカーが時間切れで落ちたときなど）。
+// 画面は押し直しのボタンを出し、claimSetup はやり直しを受ける
+export const SETUP_STALE_MS = 5 * 60 * 1000;
+
+// 画面に出す初期化の状態。running が期限を過ぎていれば stale
+export function setupStateOf(item) {
+  const setup = item?.setup ?? 'none';
+  if (setup === 'running' && Date.now() - Date.parse(item.setupAt ?? 0) > SETUP_STALE_MS) return 'stale';
+  return setup;
+}
+
+// 初期化を始めてよいときだけ、setup を running にし、この初期化のトークンを書く（二重に始めない）。
+// ワーカーは、表のトークンと同じ依頼だけを処理する。止まった古い依頼が後から渡し直されても、アクセスポイントを二重に作らない
+export async function claimSetup(user, token) {
+  const { usersTable } = await config();
+  const now = Date.now();
+  try {
+    await ddb.send(new UpdateCommand({
+      TableName: usersTable, Key: { user },
+      UpdateExpression: 'SET setup = :r, setupAt = :t, setupToken = :k',
+      ConditionExpression: '#m = :yes AND (setup = :none OR setup = :err OR (setup = :r AND setupAt < :stale))',
+      ExpressionAttributeNames: { '#m': 'member' },
+      ExpressionAttributeValues: {
+        ':r': 'running', ':t': new Date(now).toISOString(), ':k': token, ':yes': true, ':none': 'none', ':err': 'error',
+        ':stale': new Date(now - SETUP_STALE_MS).toISOString(),
+      },
+    }));
+    return true;
+  } catch (e) {
+    if (e.name === 'ConditionalCheckFailedException') return false;
     throw e;
   }
 }
 
+// MicroVM の状態（ID と段階）
+export async function readState(user) {
+  return (await getUser(user))?.vm ?? null;
+}
+
 export async function writeState(user, value) {
-  await ssm.send(new PutParameterCommand({
-    Name: stateParameter(user), Type: 'String', Overwrite: true,
-    Value: JSON.stringify({ ...value, updatedAt: new Date().toISOString() }),
+  const { usersTable } = await config();
+  await ddb.send(new UpdateCommand({
+    TableName: usersTable, Key: { user },
+    UpdateExpression: 'SET vm = :v',
+    ExpressionAttributeValues: { ':v': { ...value, updatedAt: new Date().toISOString() } },
   }));
+}
+
+// ---- MicroVM の表（DynamoDB の gekko16-microvms）。書くのはワーカーだけ、読むのは仲介だけ。
+//   キーは MicroVM の ID の先頭 40 文字。実行ロールのセッション名（Lambda-microvmsExecutor-<先頭 40 文字>）に入る部分
+export const MICROVM_KEY_LENGTH = 40;
+// MicroVM は最長 8 時間動き、一時停止のまま 8 時間保たれる。余裕を 1 時間足す
+const MICROVM_RECORD_SECONDS = 17 * 3600;
+
+export async function recordMicrovm(microvmId, user, sub, accessPointId) {
+  const { microvmsTable } = await config();
+  await ddb.send(new PutCommand({
+    TableName: microvmsTable,
+    Item: {
+      key: microvmId.slice(0, MICROVM_KEY_LENGTH), microvmId, user, sub, accessPointId,
+      recordedAt: new Date().toISOString(), expiresAt: Math.floor(Date.now() / 1000) + MICROVM_RECORD_SECONDS,
+    },
+  }));
+}
+
+export async function findMicrovm(key) {
+  const { microvmsTable } = await config();
+  const item = (await ddb.send(new GetCommand({ TableName: microvmsTable, Key: { key }, ConsistentRead: true }))).Item;
+  // TTL の削除は遅れることがあるので、期限は自分でも確かめる
+  return item && item.expiresAt * 1000 > Date.now() ? item : null;
 }
 
 // KVS の書き込み。ETag はストア全体で 1 つなので、合わなければ読み直して書き直す

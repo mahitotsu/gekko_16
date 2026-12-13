@@ -18,9 +18,12 @@ import {
 import type { StackProps } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
 
-export interface WorkspaceStackProps extends StackProps {
-  readonly users: string[];
-}
+export type WorkspaceStackProps = StackProps;
+
+// 作業環境の共通の設定（秘密は入れない）。ワーカーが MicroVM の起動に使う
+export const WORKSPACE_CONFIG_PARAMETER = '/gekko16/workspace/config';
+// トークンの仲介の URL。入口のスタックが書き、作業環境のスクリプトが読む
+export const BROKER_URL_PARAMETER = '/gekko16/edge/broker-url';
 
 const BASE_IMAGE_ARN = 'arn:aws:lambda:ap-northeast-1:aws:microvm-image:al2023-1';
 const BASE_IMAGE_VERSION = '4';
@@ -40,11 +43,13 @@ export class WorkspaceStack extends Stack {
   // 入口のスタック（edge-stack.ts）が MicroVM を起動するために使う
   public readonly imageArn: string;
   public readonly connectorArn: string;
-  public readonly executionRoleArns: string[];
+  // 全員で共有する実行ロール（実験 13）。利用者は、AWS が付けるセッション名の MicroVM の ID で見分ける
+  public readonly executionRoleArn: string;
   // 利用者の秘密（claude.ai のトークン、GitHub の PAT）を暗号化する鍵。入口の ID プールのロールが、これで書く
   public readonly secretsKeyArn: string;
   // 作業領域の EFS。入口のスタックの、マウント用のロール（実験 12）が使う
   public readonly fileSystemArn: string;
+  public readonly fileSystemId: string;
 
   constructor(scope: Construct, id: string, props: WorkspaceStackProps) {
     super(scope, id, props);
@@ -104,7 +109,7 @@ export class WorkspaceStack extends Stack {
       resolverQueryLogConfigId: queryLog.attrId, resourceId: vpc.vpcId,
     });
 
-    // ---- 実行ロール（利用者ごと）。EFS は本人のアクセスポイント経由だけ、Parameter Store は本人のパスだけ
+    // ---- 実行ロール（全員で共有）。EFS と Parameter Store の利用者ごとの権限は持たない
     const lambdaTrust = () => new iam.ServicePrincipal('lambda.amazonaws.com', {
       conditions: { StringEquals: { 'aws:SourceAccount': Aws.ACCOUNT_ID } },
     });
@@ -145,31 +150,24 @@ export class WorkspaceStack extends Stack {
         conditions: { StringEquals: { 'bedrock:InferenceProfileArn': profileArn } },
       }),
     ];
-    const execRoles = new Map<string, iam.Role>();
-    for (const user of props.users) {
-      const role = new iam.Role(this, `ExecRole-${user}`, {
-        roleName: `gekko16-exec-${user}`,
-        assumedBy: lambdaTrust(),
-        description: `gekko16 MicroVM execution role for ${user}`,
-      });
-      role.addToPolicy(logsStatement);
-      ecrPullStatements.forEach((s) => role.addToPolicy(s));
-      bedrockStatements.forEach((s) => role.addToPolicy(s));
-      const boxStream = new logs.LogStream(this, `BoxStream-${user}`, {
-        logGroup: boxLogs, logStreamName: user, removalPolicy: RemovalPolicy.DESTROY,
-      });
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-        resources: [`arn:${Aws.PARTITION}:logs:${Aws.REGION}:${Aws.ACCOUNT_ID}:log-group:${boxLogs.logGroupName}:log-stream:${user}`],
-      }));
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['ssm:GetParameter'],
-        resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter/gekko16/users/${user}/*`],
-      }));
-      // 秘密の鍵のポリシーが、このタグで本人のパスだけの復号を許す
-      Tags.of(role).add('username', user);
-      execRoles.set(user, role);
-    }
+    // 共有の実行ロール。利用者ごとの区別は、IAM ではなく、仲介が MicroVM の記録で行う（docs/auth.md 5 節）
+    const execRole = new iam.Role(this, 'ExecRole', {
+      roleName: 'gekko16-exec',
+      assumedBy: lambdaTrust(),
+      description: 'gekko16 MicroVM execution role shared by all users',
+    });
+    execRole.addToPolicy(logsStatement);
+    ecrPullStatements.forEach((s) => execRole.addToPolicy(s));
+    bedrockStatements.forEach((s) => execRole.addToPolicy(s));
+    // Box の判定記録。ストリームは <利用者>/<sub> で、作業環境のランチャーが作る。IAM では本人のストリームに絞れない（共有ロールの弱点）
+    execRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+      resources: [`arn:${Aws.PARTITION}:logs:${Aws.REGION}:${Aws.ACCOUNT_ID}:log-group:${boxLogs.logGroupName}:log-stream:*`],
+    }));
+    execRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['ssm:GetParameter'],
+      resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${BROKER_URL_PARAMETER}`],
+    }));
 
     // ---- 利用者の秘密の鍵。1 つの鍵で、利用者ごとの分け方は鍵のポリシーの条件で決める。
     //      鍵のポリシーの root（AccountRootPrincipal）は、ルートユーザーではなく「このアカウント」を指し、可否を IAM に委ねる。
@@ -223,20 +221,9 @@ export class WorkspaceStack extends Stack {
         ArnLike: { 'aws:PrincipalArn': execRolePattern },
       },
     }));
-    for (const user of props.users) {
-      execRoles.get(user)!.addToPolicy(new iam.PolicyStatement({
-        actions: ['kms:Decrypt'],
-        resources: [secretsKey.keyArn],
-        conditions: {
-          StringEquals: { 'kms:ViaService': ssmService },
-          StringLike: { 'kms:EncryptionContext:PARAMETER_ARN': ownParameters },
-        },
-      }));
-    }
 
-    // ---- EFS: 利用者ごとのアクセスポイント。TLS が必須。ファイルシステムのポリシーが何も許さないので、
-    //      匿名の NFS クライアントは入れず、実行ロールの IAM のポリシー（本人のアクセスポイント経由だけ）で入る。
-    //      アクセスポイントの ARN をファイルシステムのポリシーに書くと循環するので、許可は IAM の側に置く
+    // ---- EFS: TLS が必須。ファイルシステムのポリシーが何も許さないので、匿名の NFS クライアントは入れず、
+    //      IAM のポリシー（マウント用のロール、片付けの Lambda）で、決まったアクセスポイント経由だけ入る
     const fileSystem = new efs.FileSystem(this, 'Efs', {
       vpc,
       vpcSubnets: { subnets: vpc.publicSubnets },
@@ -256,17 +243,45 @@ export class WorkspaceStack extends Stack {
         })],
       }),
     });
-    const accessPoints = new Map<string, efs.AccessPoint>();
-    for (const user of props.users) {
-      const ap = fileSystem.addAccessPoint(`Ap-${user}`, {
-        path: `/users/${user}`,
-        posixUser: { uid: '1000', gid: '1000' },
-        createAcl: { ownerUid: '1000', ownerGid: '1000', permissions: '750' },
-      });
-      // 実行ロールには EFS の権限を与えない（実験 12）。マウントは、仲介が返すマウント用のロールの資格情報で行う。
-      // マウント用のロールは、タグ ap と同じアクセスポイント経由だけを許す（edge-stack.ts）
-      accessPoints.set(user, ap);
-    }
+    // 利用者のアクセスポイントは、利用者の初期化のときにワーカーが作る（パス /users/<Cognito の sub>。edge/app/worker.mjs の setup）。
+    // 実行ロールには EFS の権限を与えない（実験 12）。マウントは、仲介が返すマウント用のロールの資格情報で行う
+
+    // ---- 片付けの Lambda（実験 13）。利用者を消すときに、管理者が呼んで /users/<フォルダ> を消す。
+    //      API ではファイルを消せないので、EFS を /users のアクセスポイントでマウントする。/users の持ち主は root なので、root で入る。
+    //      呼べるのは、lambda:InvokeFunction を持つ管理者だけ（関数 URL もトリガーも付けない）
+    const janitorAp = fileSystem.addAccessPoint('JanitorAp', {
+      path: '/users',
+      posixUser: { uid: '0', gid: '0' },
+    });
+    const janitorSg = new ec2.SecurityGroup(this, 'JanitorSg', {
+      vpc, description: 'gekko16 EFS janitor: NFS to EFS only', allowAllOutbound: false,
+    });
+    janitorSg.addEgressRule(efsSg, ec2.Port.tcp(2049), 'NFS to EFS');
+    efsSg.addIngressRule(janitorSg, ec2.Port.tcp(2049), 'NFS from the janitor');
+    const janitorLogs = new logs.LogGroup(this, 'JanitorLogs', {
+      logGroupName: '/gekko16/efs-janitor', retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const janitor = new lambda.Function(this, 'Janitor', {
+      functionName: 'gekko16-efs-janitor',
+      description: 'gekko16: lists or deletes a user folder under /users on EFS (admin only)',
+      runtime: lambda.Runtime.NODEJS_24_X,
+      architecture: lambda.Architecture.ARM_64,
+      handler: 'index.handler',
+      code: lambda.Code.fromAsset(path.join(import.meta.dirname, '..', 'janitor')),
+      timeout: Duration.minutes(5),
+      memorySize: 256,
+      vpc,
+      vpcSubnets: { subnets: vpc.publicSubnets },
+      allowPublicSubnet: true,
+      securityGroups: [janitorSg],
+      filesystem: lambda.FileSystem.fromEfsAccessPoint(janitorAp, '/mnt/users'),
+      logGroup: janitorLogs,
+    });
+    janitor.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['elasticfilesystem:ClientRootAccess'],
+      resources: [fileSystem.fileSystemArn],
+      conditions: { StringEquals: { 'elasticfilesystem:AccessPointArn': janitorAp.accessPointArn } },
+    }));
 
     // ---- 出口のコネクタ（VPC_EGRESS、ServiceManaged の公開 IPv4）
     const connectorRole = new iam.Role(this, 'ConnectorOperatorRole', {
@@ -354,24 +369,20 @@ export class WorkspaceStack extends Stack {
     });
     image.node.addDependency(buildRole);
 
-    // ---- 接続用プロキシが読む、利用者ごとの設定（秘密は入れない）
-    for (const user of props.users) {
-      const config = {
+    // ---- ワーカーが MicroVM の起動に使う、共通の設定（秘密は入れない）
+    new ssm.StringParameter(this, 'WorkspaceConfig', {
+      parameterName: WORKSPACE_CONFIG_PARAMETER,
+      description: 'gekko16 workspace config shared by all users (no secrets)',
+      stringValue: Stack.of(this).toJsonString({
         region: Aws.REGION,
         imageArn: image.attrImageArn,
         imageVersion: image.attrLatestActiveImageVersion,
         connectorArn: connector.attrArn,
-        executionRoleArn: execRoles.get(user)!.roleArn,
+        executionRoleArn: execRole.roleArn,
         fileSystemId: fileSystem.fileSystemId,
-        accessPointId: accessPoints.get(user)!.accessPointId,
         logGroup: microvmLogs.logGroupName,
-      };
-      new ssm.StringParameter(this, `Config-${user}`, {
-        parameterName: `/gekko16/users/${user}/config`,
-        stringValue: Stack.of(this).toJsonString(config),
-        description: `gekko16 workspace config for ${user} (no secrets)`,
-      });
-    }
+      }),
+    });
 
     // ---- 起動の記録。RunMicrovm、CreateMicrovmAuthToken などは CloudTrail のデータイベントで、既定では残らない。
     //      MicroVM のイメージ（資源の型 AWS::Lambda::MicrovmImage）のデータイベントだけを、S3 と CloudWatch Logs に送る
@@ -426,13 +437,15 @@ export class WorkspaceStack extends Stack {
 
     this.imageArn = image.attrImageArn;
     this.connectorArn = connector.attrArn;
-    this.executionRoleArns = props.users.map((u) => execRoles.get(u)!.roleArn);
+    this.executionRoleArn = execRole.roleArn;
     this.secretsKeyArn = secretsKey.keyArn;
     this.fileSystemArn = fileSystem.fileSystemArn;
+    this.fileSystemId = fileSystem.fileSystemId;
 
     new CfnOutput(this, 'ImageArn', { value: image.attrImageArn });
     new CfnOutput(this, 'ImageVersion', { value: image.attrLatestActiveImageVersion });
     new CfnOutput(this, 'ConnectorArn', { value: connector.attrArn });
     new CfnOutput(this, 'FileSystemId', { value: fileSystem.fileSystemId });
+    new CfnOutput(this, 'JanitorFunction', { value: janitor.functionName });
   }
 }

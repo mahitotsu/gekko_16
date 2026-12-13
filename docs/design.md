@@ -23,7 +23,7 @@
 - **隔離:** エージェントが環境を壊しても、ほかの利用者と AWS アカウントに及ばない。
 - **認証:** 社内の ID で入り、自分の環境にだけ入れる。
 - **開発体験:** VS Code と Claude Code を使える。コーディングの大半はエージェントが担う前提で、UI はブラウザで足りる。
-- **イミュータブル:** 承認したイメージだけが動き、新しく起動すると初期状態から始まる。MicroVM のイメージは、Dockerfile から作る版付きの成果物である（[What's New](https://aws.amazon.com/about-aws/whats-new/2026/06/aws-lambda-microvms/)）。新しく起動すると、イメージを作ったときのスナップショットから始まる（AWS の Lambda MicroVMs ガイドによる）。再開した場合は前回の状態が残るが、最長 8 時間で破棄される。作業ディレクトリだけは EFS に置き、MicroVM が破棄されても残す（[5-7](#5-7-作業ディレクトリは利用者ごとの-efs-に置き8-時間を超えて残す)）。
+- **イミュータブル:** 承認したイメージだけが動き、新しく起動すると初期状態から始まる。MicroVM のイメージは、Dockerfile から作る版付きの成果物である（[What's New](https://aws.amazon.com/about-aws/whats-new/2026/06/aws-lambda-microvms/)）。新しく起動すると、イメージを作ったときのスナップショットから始まる（AWS の Lambda MicroVMs ガイドによる）。再開した場合は前回の状態が残るが、最長 8 時間で破棄される。作業ディレクトリだけは EFS に置き、MicroVM が破棄されても残す（[5-7](#5-7-作業ディレクトリはアカウントごとの-efs-の領域に置き8-時間を超えて残す)）。
 - **小ささ:** 常時動くサーバーや専用の基盤を持たず、置いただけでかかる費用を最小にする。
 
 **非目標:**
@@ -43,13 +43,13 @@
 |---|---|---|
 | 入口 | 利用者を決め、本人の MicroVM へトークンを付けて中継する | CloudFront、CloudFront Functions、KeyValueStore |
 | ログインと画面 | ログイン、起動待ちの画面、GitHub との連携 | Amazon Cognito（ユーザープール）、Lambda（関数 URL） |
-| 起動と更新 | MicroVM の起動と再開、トークンの発行と更新 | SQS FIFO、Lambda、EventBridge Scheduler |
+| 起動と更新 | 初期化、MicroVM の起動と再開、トークンの発行と更新 | SQS FIFO、Lambda、EventBridge Scheduler、DynamoDB（利用者と MicroVM の記録） |
 | MicroVM | 1 人 1 台の作業環境 | Lambda MicroVMs |
 | UI | ブラウザで使う VS Code | `code serve-web`（条件付き。[5-2](#5-2-ui-は公式のブラウザ版-vs-code-を第一候補にしライセンスの確認を条件にする)） |
 | エージェント | Claude Code を、ポリシーの下で動かす | Strands Box |
 | 出口 | VPC を通し、名前解決でも絞る | VPC_EGRESS コネクタ（AWS 管理の公開 IP）、DNS Firewall |
 | コンテナ | 人が作業環境の中で、アプリと依存のサービスを動かして確かめる | Docker Engine、Docker Compose、Amazon ECR（プルスルーキャッシュ） |
-| 作業領域 | 8 時間を超えて残る作業ディレクトリ | Amazon EFS（利用者ごとのアクセスポイント） |
+| 作業領域 | 8 時間を超えて残る作業ディレクトリ | Amazon EFS（初期化のときに作る、アカウントごとのアクセスポイント） |
 | Git | ソースコードの置き場所 | GitHub |
 | 推論 | Claude Code のモデルを、会社の AWS アカウントで呼ぶ | Amazon Bedrock（Claude Haiku 4.5） |
 | GitHub の連携 | 利用者ごとの GitHub のトークンを置き、本人の作業環境にだけ渡す | AgentCore Identity（トークンボールト）、GitHub App、Lambda（仲介） |
@@ -85,7 +85,9 @@ MicroVM の URL へ届くには、IAM で発行する認証トークンが要る
 
 中継のとき、ブラウザが見ている元の `Host` を `X-Forwarded-Host` で渡す。VS Code のサーバーは、この値から、ブラウザが WebSocket をつなぐ先を決める。元の値を渡さないと、ブラウザが入口を通らずにエンドポイントへつなごうとして失敗する（実験 4）。
 
-認可は IAM で決める。MicroVM の起動、トークンの発行、実行ロールを渡すことは、ワーカーにだけ許す。ワーカーは操作用のロールを、利用者名を SourceIdentity にして引き受けるので、CloudTrail で利用者ごとに辿れる。デプロイで指定した一覧に Cognito の利用者名がある者だけが使える。
+認可は IAM で決める。MicroVM の起動、トークンの発行、実行ロールを渡すことは、ワーカーにだけ許す。ワーカーは操作用のロールを、利用者名を SourceIdentity にして引き受けるので、CloudTrail で利用者ごとに辿れる。作業環境を持てるのは、Cognito のグループ `workspace` の人だけである。
+
+利用者は、管理者が [edge/admin-user.mjs](../edge/admin-user.mjs) で登録する。デプロイは要らない。Cognito が仮のパスワードを招待メールで送り、利用者は初回のログインでパスワードを決める。続けて、トップページのボタンで作業環境を初期化する。ワーカーが本人のアクセスポイントを作り、DynamoDB の表 `gekko16-users` に状態を書く。初期化に失敗したら画面に出し、利用者が押し直す。
 
 ### 5-2. UI は公式のブラウザ版 VS Code を第一候補にし、ライセンスの確認を条件にする
 第一候補は、Microsoft 公式の VS Code CLI に入っている `code serve-web` である。本家と同じ VS Code で、Marketplace の拡張機能を、イメージに入れて使える。入口を通して、ブラウザ版の VS Code が開き、ターミナルも動いた（[実験の記録](findings.md)）。
@@ -154,7 +156,7 @@ Box の外にも、出口の制限を 1 つ置く。MicroVM は、既定では�
 推論は Amazon Bedrock に固定する。Claude Code は Bedrock のモデルを呼び（`CLAUDE_CODE_USE_BEDROCK=1`）、Box の外のゲートウェイが、MicroVM の実行ロールで各要求に署名する。Box には、この形の pack（`@box/bedrock`、`sign-in = "aws"`）がある。Box の中のエージェントは資格情報を持たないので、利用者が Claude の鍵を発行して登録する手順もない。理由は次の 3 つである。
 
 - **鍵がない:** Claude の鍵を、利用者が発行し、預け、更新する必要がない。漏れる鍵もない。
-- **記録と統制が AWS の中で閉じる:** モデルの呼び出しを、IAM で利用者ごとに許し、Bedrock の呼び出しログに実行ロールで残せる（[5-6](#5-6-記録は-4-つのログを利用者に結び付けて集める)）。
+- **記録と統制が AWS の中で閉じる:** モデルの呼び出しを IAM で許す。Bedrock の呼び出しログには、実行ロールのセッション名（MicroVM の ID）が残る（[5-6](#5-6-記録は-4-つのログを利用者に結び付けて集める)）。
 - **契約がまとまる:** 費用は会社の AWS アカウントに付く。開発者ごとに Claude の契約を用意しなくてよい。
 
 モデルは、費用を抑えるため Claude Haiku 4.5 だけにする。日本国内（東京と大阪）だけで推論する推論プロファイル `jp.anthropic.claude-haiku-4-5-20251001-v1:0` を使う。守りは次の 2 段である。
@@ -175,12 +177,12 @@ Anthropic のモデルを Bedrock で初めて使うときは、アカウント�
 
 連携と取り出しの流れは、次の図のとおりである。
 
-![GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の実行ロールの本人の分だけを返す](figures/seq-github-link.svg)
+![GitHub との連携と、トークンの取り出しの流れ。画面の Lambda がクッキーの本人として連携を始めて完了させ、仲介の Lambda が呼び出し元の MicroVM の本人の分だけを返す](figures/seq-github-link.svg)
 
-トークンを読み書きできるのは、利用者を確かに決められる 2 つの Lambda だけにする。AgentCore Identity の `GetWorkloadAccessTokenForUserId` は、渡された利用者の ID を検証しない（[AWS 管理ポリシーの注意](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-iam-awsmanpol.html)）。この権限を作業環境の実行ロールに与えると、alice の環境から bob を名乗れてしまう。そこで、利用者を次の 2 か所だけで決める。ボールトの中では、どちらも `gekko16-<利用者名>` という同じ ID を使う。
+トークンを読み書きできるのは、利用者を確かに決められる 2 つの Lambda だけにする。AgentCore Identity の `GetWorkloadAccessTokenForUserId` は、渡された利用者の ID を検証しない（[AWS 管理ポリシーの注意](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-iam-awsmanpol.html)）。この権限を作業環境の実行ロールに与えると、alice の環境から bob を名乗れてしまう。そこで、利用者を次の 2 か所だけで決める。ボールトの中では、どちらも `gekko16-<sub>` という同じ ID を使う。sub は Cognito のアカウントごとの ID で、同じ名前で登録し直した別の人には届かない。
 
 - **連携（画面の Lambda）:** 署名付きのセッションのクッキーで利用者を決め、認可を始め、GitHub から戻ったときに完了させる（`CompleteResourceTokenAuth`）。始めた人と完了させる人が違えば、AgentCore Identity が拒否する。
-- **取り出し（仲介の Lambda）:** IAM 認証の関数 URL で受け、呼び出し元のロールの ARN（`gekko16-exec-<利用者名>`）で利用者を決める。要求の本文は見ない。自前の Lambda をこの形にそろえる方針と、ほかの呼び出し先の扱いは、[認証と認可の方式](auth.md) にある。
+- **取り出し（仲介の Lambda）:** IAM 認証の関数 URL で受ける。呼び出し元の ARN のセッション名から MicroVM の ID を取り、ワーカーが書いた記録（表 `gekko16-microvms`）で利用者を決める。要求の本文は見ない。自前の Lambda をこの形にそろえる方針と、ほかの呼び出し先の扱いは、[認証と認可の方式](auth.md) にある。
 
 作業環境の実行ロールに許すのは、仲介を呼ぶことだけである。AgentCore Identity の API と、GitHub App のシークレットは、ポリシーシミュレーターで拒否されることを確かめた（[実験の記録](findings.md)）。作業環境の中では、2 つの経路が仲介からトークンを受け取る。
 
@@ -197,33 +199,33 @@ Anthropic のモデルを Bedrock で初めて使うときは、アカウント�
 App をインストールしていないリポジトリは、public でも、ターミナルの git で clone できない。トークンを付けると、GitHub が 403 を返すからである（[実験の記録](findings.md)）。トークンを付けずに試し直すかは未決である（[10 節](#10-未決事項)）。
 
 ### 5-6. 記録は 4 つのログを、利用者に結び付けて集める
-「誰が何をしたか」を辿るため、実行ロールを利用者ごとに分け、MicroVM のログストリーム名に利用者名を入れる。少人数のチームなら、ロールの数は管理できる（推定）。各ログと利用者の結び付けは、次のとおり。
+「誰が何をしたか」を辿るため、MicroVM の ID と利用者の対応をワーカーが記録し、Box のログストリーム名に利用者名と sub を入れる。実行ロールは全員で 1 つなので、AWS の記録に残る身元は MicroVM の ID までである。各ログと利用者の結び付けは、次のとおり。
 
 | ログ | 分かること | 利用者との結び付け |
 |---|---|---|
 | CloudTrail | AWS API の呼び出し。MicroVM の起動とトークンの発行は、データイベントで残す | ワーカーが引き受けたロールの SourceIdentity（利用者名） |
-| Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール。Claude Code の操作（ツールの名前と成否。プロンプトの本文は伏せ字） | 利用者名を入れたログストリーム |
-| Bedrock の呼び出しログ（設定は未実施） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` の実行ロール |
+| Box の判定記録 | 通信、Box のシェルと Python を通した操作の許可・拒否と、当たったルール。Claude Code の操作（ツールの名前と成否。プロンプトの本文は伏せ字） | ログストリーム `<利用者>/<sub>`。名前はランチャーが決め、IAM では本人の分に絞れない |
+| Bedrock の呼び出しログ（設定は未実施） | 呼び出したモデル、トークン数。設定すれば入出力の本文 | `identity.arn` のセッション名（MicroVM の ID）を、ワーカーの記録と照らす |
 | DNS Firewall のログ | 問い合わせたドメインと、止めたもの | 結び付かない。送信元はコネクタの ENI の IP で、コネクタを共有する MicroVM で同じになる（[実験の記録](findings.md)） |
 
 このほかに、入口の CloudFront のアクセスログを S3 に残す。要求ごとに、時刻、パス、結果（中継したか、ログインや起動待ちの画面へ送ったか）が分かる。クッキーは残さないので、利用者名は入らない。クッキーを残すと、ログを読める人が 8 時間なりすませるからである。利用者は、CloudTrail と Box の判定記録で辿る。
 
-MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、一時停止、再開、終了は、CloudTrail のデータイベントである。既定の管理イベントには残らず、trail で資源の型 `AWS::Lambda::MicrovmImage` のデータイベントを有効にしたときだけ残る（[Lambda MicroVMs の監視](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html)）。有効にすると、ワーカーが引き受けたロールの SourceIdentity（利用者名）つきで残った（実験 6）。届くまでには、約 5 分かかった（実験 5）。入口のトークンの値と、起動の引数の利用者名は伏せられる。どの利用者の環境かは、記録の実行ロールの ARN（`gekko16-exec-<利用者>`）で分かる（[実験の記録](findings.md)）。ワーカーは、利用者ごとの設定にある実行ロールだけを渡す。実行ロールの権限は本人の資源に限られ、ほかの利用者の秘密、記録、作業領域には届かないことを確かめた（[実験の記録](findings.md)）。Bedrock の呼び出しログは、呼び出し元のロールを `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。署名には MicroVM の実行ロールを使い、本人のログストリームにだけ書ける権限を与える。MicroVM の中で、この形で送れることを確かめた（[実験の記録](findings.md)）。
+MicroVM の起動（`RunMicrovm`）、入口のトークンの発行（`CreateMicrovmAuthToken`）、一時停止、再開、終了は、CloudTrail のデータイベントである。既定の管理イベントには残らず、trail で資源の型 `AWS::Lambda::MicrovmImage` のデータイベントを有効にしたときだけ残る（[Lambda MicroVMs の監視](https://docs.aws.amazon.com/lambda/latest/dg/microvms-monitoring.html)）。有効にすると、ワーカーが引き受けたロールの SourceIdentity（利用者名）つきで残った（実験 6）。届くまでには、約 5 分かかった（実験 5）。入口のトークンの値と、起動の引数の利用者名は伏せられる。どの利用者の環境かは、MicroVM の ID をワーカーの記録（表 `gekko16-microvms` と、ワーカーのログの `run`）と照らして分かる。実行ロールは、EFS とボールトに直接は届かない。本人の作業領域と GitHub のトークンは、仲介の Lambda が MicroVM の ID で本人を決めて渡す（[実験 13](findings.md#実験-132026-12-1314)）。Bedrock の呼び出しログは、呼び出し元のロールとセッション名を `identity.arn` に残す（[呼び出しログ](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)）。Box の判定記録は、`[telemetry]` に `kind = "cloudwatch_logs"` を書いて、CloudWatch Logs に直接送る。署名には MicroVM の実行ロールを使う。実行ロールは全員で共有するので、ロググループの中のどのストリームにも書ける。MicroVM の中で、この形で送れることを確かめた（[実験の記録](findings.md)）。
 
 推論は Bedrock なので、モデル呼び出しの記録は AWS の中で完結する。Box の判定記録には、Bedrock への要求と、その許可・拒否が残る。Bedrock の呼び出しログはアカウント単位の設定で、CloudFormation の資源がない。設定の方法は未決である（[10 節](#10-未決事項)）。
 
 MicroVM の中に残る Box の記録は、改ざん防止の監査ログではないと、Box の文書自身が書いている（[limitations](https://github.com/strands-agents/box/blob/main/docs/cli/limitations.md)）。このため、外へすぐ送る。
 
-### 5-7. 作業ディレクトリは、利用者ごとの EFS に置き、8 時間を超えて残す
+### 5-7. 作業ディレクトリは、アカウントごとの EFS の領域に置き、8 時間を超えて残す
 MicroVM は最長 8 時間で破棄され、Lambda MicroVMs には、それを超えて残る保存領域を付ける機能がない。そこで、作業ディレクトリを Amazon EFS に置き、MicroVM の中からマウントする。追加の OS 権限 `ALL` を付けたイメージで、IAM 認証と TLS でマウントでき、一時停止と再開、作り直しをまたいで内容が残った。権限を付けないイメージでは、マウントできなかった（[実験の記録](findings.md)）。
 
 EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る口がなく、入口はサブネットに置くマウントターゲット（私設 IP を持つ ENI）だけである（[EFS](https://docs.aws.amazon.com/efs/latest/ug/accessing-fs.html)）。MicroVM は VPC_EGRESS コネクタで VPC に入り、マウントターゲットへ NFS（TCP 2049）で接続する。公開 IP とインターネットゲートウェイは通らない。
 
 | 設定 | 内容 |
 |---|---|
-| 分け方 | 利用者ごとにアクセスポイントを作り、ルートのディレクトリと POSIX の利用者を固定する |
-| 認可 | ファイルシステムポリシーで IAM 認可と TLS を必須にする。実行ロールには、本人のアクセスポイントだけをマウントする権限を与える |
-| マウント | Box の外で、起動と再開のときに、efs-utils の IAM 認証で行う。資格情報は実行ロールのものを使う |
+| 分け方 | 初期化のときに、ワーカーがアカウントごとにアクセスポイントを作る。ルートのディレクトリを `/users/<sub>` に、POSIX の利用者を uid 1000 に固定する |
+| 認可 | ファイルシステムポリシーで IAM 認可と TLS を必須にする。実行ロールには EFS の権限を与えない。マウント用のロールは、タグ `ap` と同じアクセスポイントだけを許す |
+| マウント | Box の外で、起動と再開のときに、efs-utils の IAM 認証で行う。資格情報は、仲介の Lambda が本人のアクセスポイントのタグを付けてマウント用のロールを引き受け、15 分の分を渡す |
 | Box との関係 | Box には、EFS 上のプロジェクトのディレクトリだけを見せる |
 | 置かないもの | HOME、Claude Code の設定（`CLAUDE_CONFIG_DIR`）、Box の状態のディレクトリ（`box_dir`）、git の認証情報は、MicroVM のローカルに置く。`box_dir` には Box が中継に使う CA の秘密鍵がある。EFS に置くと、8 時間を超えて残り、バックアップにも入る |
 | 名前解決 | DNS Firewall の許可リストに、ファイルシステムの名前（`fs-….efs.<リージョン>.amazonaws.com`）を加える |
@@ -253,13 +255,15 @@ EFS への通信は、VPC の中で閉じる。EFS には VPC の外から入る
 | 入口 | 従量課金の CloudFront | 定額の Free プラン | KVS を使えない | 利用量に比例して課金される |
 | 終了の検知 | カスタムエラー応答 | Lambda@Edge の origin response | us-east-1 への複製と費用が増える | 5xx のたびに、起動待ちの画面を通る |
 | GitHub の鍵 | GitHub App の 3LO と AgentCore Identity | 利用者が PAT を発行して貼る（Parameter Store と専用の KMS の鍵） | 利用者が鍵を発行し、期限と範囲を自分で管理する。長命の鍵が残りやすい | 管理者がトークンを取り出せる見込み。App を入れたリポジトリにしか届かない |
-| トークンの受け渡し | 仲介の Lambda が、呼び出し元のロールで利用者を決める | 実行ロールに AgentCore Identity の権限を与える | 利用者の ID を検証しない API なので、alice の環境から bob を名乗れる | Lambda が 1 つ増える |
+| トークンの受け渡し | 仲介の Lambda が、呼び出し元のセッション名と記録で利用者を決める | 実行ロールに AgentCore Identity の権限を与える | 利用者の ID を検証しない API なので、alice の環境から bob を名乗れる | Lambda が 1 つ増える |
 | 仲介の入口 | IAM 認証の関数 URL | API Gateway の HTTP API | DNS Firewall を変えずに済むが、`*.amazonaws.com` で既にどのアカウントの API にも届くので、守りは変わらない。資源が増える | DNS Firewall に `*.lambda-url.ap-northeast-1.on.aws` を足す（ホスト名がデプロイで決まるため） |
 | 仲介の入口 | IAM 認証の関数 URL | Lambda の Invoke API | 関数の側で、呼び出し元が分からない | 同上 |
 | UI | `code serve-web` | code-server | 本家と違い、拡張は Open VSX からに限られる | ライセンスの確認が要る |
 | コンテナのイメージ | ECR のプルスルーキャッシュ | DNS Firewall で Docker Hub を許す | 出口の許可リストが広がる。Docker Hub の取得の回数の制限を受ける | Docker Hub にだけあるイメージは取れない。イメージの名前を ECR の名前に書き換える |
 | 動作の確認 | 人は作業環境の中、AI は外の検証の環境 | 入口で、開発用のポートにも中継する | 外から届く対象が、VM の中で立てたサーバーすべてに広がる。パスの先頭に入口の経路が付くので、絶対パスで資源を読むアプリは壊れる | 検証の環境を、別に作って守る必要がある |
 | 動作の確認 | 人は作業環境の中、AI は外の検証の環境 | 作業環境の中で、AI が確かめる | Box の中ではポートを開けず、127.0.0.1 にも届かない | 同上 |
+| 実行ロール | 全員で 1 つを共有し、セッション名の MicroVM の ID と記録で利用者を決める | 利用者ごとに CDK でロールを作る | 利用者を足すたびにデプロイが要る | ロールの ARN だけでは利用者が分からない。ARN だけを受け取る相手（Gateway のインターセプター）は使えない |
+| 実行ロール | 同上 | 利用者を足すときに、ロールを動的に作る | 権限の管理が CDK の外に出て、レビューを通らないロールができる | 同上 |
 | 推論 | Bedrock だけ（Haiku 4.5） | Claude Code が対応する契約から選べる（claude.ai のプラン、Anthropic API） | 利用者が鍵を発行して預ける。モデル呼び出しの記録が AWS の外に出る | Haiku で足りない難しい作業は、時間がかかるか失敗しうる |
 
 IPv6 だけの案は、2026 年 12 月に DNS を引いて確かめた。github.com と ssh.github.com、Bedrock の推論のエンドポイントは、IPv6 のアドレスを持っていなかった。Git を CodeCommit に、モデルを Anthropic API に替えれば IPv6 だけで済むが、GitHub と Bedrock の統制を手放すことになる。
@@ -305,7 +309,8 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
 | VS Code のライセンス | 公式版を使えない | code-server に切り替えられるようにしておく |
 | 入口に WAF がなく、回数の制限がない | ログインの画面やワーカーへの要求を、大量に送られうる | MicroVM には、有効なセッションのクッキーがなければ届かない。起動の指示は、利用者ごとに順に処理される。外に開くときは WAF を足す |
 | ワーカーは、全員の分を扱える | ワーカーは、全員の MicroVM のトークンを発行できる | 利用者は、セッションのクッキーでだけ決める。ワーカーの操作は SourceIdentity つきで CloudTrail に残る。秘密の書き込みは、ワーカーにも画面の Lambda にも許さない |
-| 起動の失敗が、その利用者の後の指示を止める | 起動の指示は利用者ごとに順に処理されるので、失敗した指示が見えない 16 分の間、同じ利用者の次の指示も処理されない。3 回まで繰り返すので、最悪で 48 分ほど起動できない。ほかの利用者には及ばない | 3 回失敗した指示は、デッドレターキューに移す。待ちを詰めるなら、ワーカーの最長の実行時間（15 分）と、見えない時間（16 分）を短くする |
+| 失敗した指示が、その利用者の後の指示を止める | 指示は利用者ごとに順に処理されるので、失敗した指示を渡し直すまで、同じ利用者の次の指示も止まる。ほかの利用者には及ばない | 初期化の失敗は渡し直さず、画面に出して押し直させる。ほかの失敗は 15 秒後に渡し直し、3 回失敗したらデッドレターキューに移す。初期化中のまま 5 分を過ぎたら、押し直せる |
+| 実行ロールを全員で共有する | 実行ロールの権限は、全員の分に及ぶ。Box のログストリームは、他人の名前のものにも書ける | EFS とボールトへは、仲介の Lambda が MicroVM の ID で本人を決めて渡す。記録を書くのはワーカーだけにする。ログストリームの名前は、Box の外のランチャーが決める |
 | 管理者は、トークンを直接発行できる | 管理者の権限があれば、利用者の作業環境に入れる | CloudTrail のデータイベントで、発行した主体を辿る |
 | 管理者は、鍵のポリシーを書き換えられる | 書き換えれば、誰の秘密でも復号できる | 書き換えは CloudTrail に `PutKeyPolicy` として残る。この記録を監視する |
 | 管理者は、KVS に書ける | KVS にセッションの行を足せば、誰のセッションでも作れ、その利用者の作業環境に入れる | KVS にはセッション ID のハッシュだけを置くので、読むだけではクッキーを作れない。KVS への書き込みは CloudTrail に残る |
@@ -341,6 +346,7 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
   - App を入れていないリポジトリで、ターミナルの git がトークンを付けずに試し直すか
   - GitHub MCP の経路。方針は [認証と認可の方式](auth.md#6-github-mcp-は中継の-lambda-で利用者を特定し同じボールトのトークンを使う) にあり、AgentCore Gateway を前に置けるかを試してから決める
   - PAT の方式で使っていた資源（Cognito の ID プール、専用の KMS の鍵、保存済みの PAT）を消す時期
+  - 消した利用者の GitHub のトークンが、ボールトに残る。消す API と、消す時期
   - 動作を確かめる検証の環境の仕組み（CodeBuild、ECS のタスク、GitHub Actions など）。誰が起動できるか、出口の制限、記録、AI からの呼び方、確認用の画面の守り方を決める
   - VS Code の画面が出てから使えるまでの 30 秒ほどを縮める方法（使わない Agent Host を止める、ビルドの時点で拡張の実行環境まで起動しておく、など）
 - **この設計の範囲外:** 人が指示を出して任せる自律実行。

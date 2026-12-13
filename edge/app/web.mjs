@@ -3,6 +3,8 @@
 //   /about              … /about/ へ送る。/about/* は S3 の紹介ページで、この Lambda は通らない
 //   /_gekko16/login     … Cognito のログインへ送る（認可コードと PKCE）。?next=settings|code|about で戻り先を決める
 //   /_gekko16/callback  … ID トークンを確かめ、セッションのクッキーを付ける
+//   /_gekko16/relogin   … Cognito のセッションを消してから、ログインへ戻す（ログインに失敗したときの「もう一度ログインする」）
+//   /_gekko16/setup     … 作業環境の初期化（POST だけ）。SQS に「初期化」を入れるだけで、アクセスポイントはワーカーが作る
 //   /_gekko16/start     … 起動待ちの画面。SQS に「起動」を入れるだけで、自分では起動しない
 //   /_gekko16/status    … 起動待ちの画面が見る状態（読むだけ）
 //   /_gekko16/settings  … GitHub との連携の状態と、「GitHub と連携する」ボタン
@@ -13,12 +15,13 @@
 //   /_gekko16/unavailable … MicroVM が 5xx を返したときに、CloudFront のカスタムエラー応答が返すページ。
 //                          利用者に依らない静的なページで、ブラウザに /_gekko16/start を開き直させる
 // 利用者は、セッションのクッキーだけで決める。URL や本文の値では決めない。
+// 作業環境を持てるのは、Cognito のグループ workspace の人だけ。ログインのたびに、利用者の表（DynamoDB）へ書き写す。
 import crypto from 'node:crypto';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import {
-  SESSION_COOKIE, SESSION_SECONDS, config, readState, createSession, readSession, verifySession, deleteSession, sessionEnd, signLogin, verifyLogin, log,
+  NAME, SESSION_COOKIE, SESSION_SECONDS, config, getUser, recordLogin, claimSetup, setupStateOf, createSession, readSession, verifySession, deleteSession, sessionEnd, signLogin, verifyLogin, log,
 } from './lib.mjs';
 import { CSP, escapeHtml, gecko, layout, notice } from './ui.mjs';
 import { landing } from './home.mjs';
@@ -68,6 +71,15 @@ function page(title, main, opts) {
 }
 
 const LOGIN_AGAIN = '<a class="button" href="/_gekko16/login">もう一度ログインする</a>';
+// Cognito の側のセッションを消してからログインし直す。Cognito のログイン画面は自分のドメインにセッションを持つので、
+// 消したユーザーのセッションが残ると、ログイン画面を出さずに、使えない認可コードを返し続ける
+const RELOGIN = '<a class="button" href="/_gekko16/relogin">もう一度ログインする</a>';
+
+async function relogin() {
+  const c = await config();
+  const q = new URLSearchParams({ client_id: c.clientId, logout_uri: `https://${c.domain}/_gekko16/login` });
+  return redirect(`${c.cognitoDomain}/logout?${q}`);
+}
 
 function base64url(buf) {
   return Buffer.from(buf).toString('base64url');
@@ -112,7 +124,7 @@ async function callback(event) {
   const pending = await verifyLogin(cookieOf(event, LOGIN_COOKIE));
   if (!pending || !q.code || q.state !== pending.state) {
     return page('ログインをやり直してください', notice('worried', 'ログインをやり直してください',
-      `<p class="muted">ログインの途中の情報が合いませんでした。</p>${LOGIN_AGAIN}`));
+      `<p class="muted">ログインの途中の情報が合いませんでした。</p>${RELOGIN}`));
   }
   // コンフィデンシャルクライアントとして、クライアントの秘密を Basic 認証で送る（client_secret_basic）
   const basic = Buffer.from(`${c.clientId}:${await clientSecret(c)}`).toString('base64');
@@ -127,17 +139,20 @@ async function callback(event) {
   if (!r.ok) {
     log({ event: 'token-exchange-failed', status: r.status });
     return page('ログインに失敗しました', notice('worried', 'ログインに失敗しました',
-      `<p class="muted">しばらくしてから、もう一度試してください。</p>${LOGIN_AGAIN}`));
+      `<p class="muted">しばらくしてから、もう一度試してください。</p>${RELOGIN}`));
   }
   const tokens = await r.json();
   const claims = await idVerifier(c).verify(tokens.id_token);
   const user = claims['cognito:username'];
-  if (!c.users.includes(user) && !(c.viewers ?? []).includes(user)) {
+  if (!NAME.test(user ?? '')) {
     log({ event: 'login-not-allowed', user: String(user).slice(0, 40) });
     return page('この環境は使えません', notice('worried', 'この環境は使えません',
-      '<p class="muted">このアカウントには、作業環境が用意されていません。<br>管理者に連絡してください。</p>'));
+      '<p class="muted">このアカウントの名前は、この環境では使えません。<br>管理者に連絡してください。</p>'));
   }
-  log({ event: 'login', user });
+  const groups = Array.isArray(claims['cognito:groups']) ? claims['cognito:groups'] : [];
+  const member = groups.includes(c.workspaceGroup);
+  await recordLogin(user, member, claims.sub);
+  log({ event: 'login', user, member });
   const to = Object.values(BACK).find((b) => q.state.endsWith(b.mark))?.to ?? '/';
   return redirect(to, [
     setCookie(SESSION_COOKIE, await createSession(user), SESSION_SECONDS),
@@ -222,12 +237,17 @@ function step(label) {
 const NO_WORKSPACE = () => page('作業環境がありません', notice('worried', 'この利用者には、作業環境がありません',
   '<p class="muted">紹介ページは見られます。作業環境が要るときは、管理者に連絡してください。</p><a href="/">トップページへ</a>'));
 
-async function hasWorkspace(user) {
-  return (await config()).users.includes(user);
+// 作業環境を持てる人なら、その人の sub（ボールトの鍵に使う）を返す。持てない人は null
+async function workspaceSub(user) {
+  const item = await getUser(user);
+  return item?.member === true && item.sub ? item.sub : null;
 }
 
 async function start(user) {
-  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  const item = await getUser(user);
+  if (!item?.member) return NO_WORKSPACE();
+  // 初期化が済んでいなければ、トップページ（初期化のボタン）へ
+  if (item.setup !== 'ready') return redirect('/');
   await enqueueStart(user);
   const main = `<div class="wait" data-user="${escapeHtml(user)}">
 <div class="hero">${gecko('alive', 130)}</div>
@@ -280,8 +300,27 @@ function ready() {
 }
 
 async function status(user) {
-  const s = await readState(user);
-  return json(200, { phase: s?.phase ?? 'starting' });
+  const item = await getUser(user);
+  return json(200, { phase: item?.vm?.phase ?? 'starting', setup: setupStateOf(item) });
+}
+
+// 初期化を始める。フォームの POST だけを受け、ほかのサイトからの送信は Origin で断る
+async function setup(user, event) {
+  const c = await config();
+  const origin = event.headers?.origin ?? '';
+  if (origin !== `https://${c.domain}`) {
+    log({ event: 'setup-bad-origin', user, origin: origin.slice(0, 80) });
+    return redirect('/');
+  }
+  const token = crypto.randomUUID();
+  if (await claimSetup(user, token)) {
+    await sqs.send(new SendMessageCommand({
+      QueueUrl: c.queueUrl, MessageBody: JSON.stringify({ action: 'setup', user, token }),
+      MessageGroupId: user, MessageDeduplicationId: `setup-${token}`,
+    }));
+    log({ event: 'setup-requested', user });
+  }
+  return redirect('/');
 }
 
 const SETTINGS_NAV = (user) => `<span>${escapeHtml(user)} さん</span><a href="/_gekko16/logout">ログアウト</a>`;
@@ -308,12 +347,13 @@ ${action}
 }
 
 async function settings(user, { justLinked = false, error = '' } = {}) {
-  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  const sub = await workspaceSub(user);
+  if (!sub) return NO_WORKSPACE();
   const configured = Boolean(await githubConfig());
   let linked = false;
   if (configured) {
     try {
-      linked = Boolean(await tokenOf(user));
+      linked = Boolean(await tokenOf(sub));
     } catch (e) {
       log({ event: 'github-status-failed', user, name: e.name, message: String(e.message).slice(0, 300) });
     }
@@ -322,9 +362,10 @@ async function settings(user, { justLinked = false, error = '' } = {}) {
 }
 
 async function githubConnect(user) {
-  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  const sub = await workspaceSub(user);
+  if (!sub) return NO_WORKSPACE();
   if (!(await githubConfig())) return redirect('/_gekko16/settings');
-  const url = await startLink(user);
+  const url = await startLink(sub);
   // AgentCore Identity が返す認可 URL だけに送る（ほかの宛先へは送らない）
   if (!/^https:\/\/[a-z0-9.-]+\.amazonaws\.com\//.test(url) && !url.startsWith('https://github.com/')) {
     log({ event: 'github-unexpected-url', user, host: String(url).slice(0, 80) });
@@ -335,13 +376,14 @@ async function githubConnect(user) {
 }
 
 async function githubCallback(user, event) {
-  if (!(await hasWorkspace(user))) return NO_WORKSPACE();
+  const sub = await workspaceSub(user);
+  if (!sub) return NO_WORKSPACE();
   const sessionUri = event.queryStringParameters?.session_id ?? '';
   if (!sessionUri || sessionUri.length > 2048) {
     return settings(user, { error: 'GitHub からの戻りに、必要な情報がありませんでした。もう一度試してください。' });
   }
   try {
-    await completeLink(user, sessionUri);
+    await completeLink(sub, sessionUri);
   } catch (e) {
     // 別の利用者が始めた連携を完了しようとしたときも、ここに来る
     log({ event: 'github-link-failed', user, name: e.name, message: String(e.message).slice(0, 300) });
@@ -359,10 +401,11 @@ const FRESH_MS = 90 * 1000;
 async function home(session) {
   if (!session) return page('gekko_16', landing(null).main);
   const { user } = session;
-  const workspace = await hasWorkspace(user);
-  const running = workspace && (await readState(user))?.phase === 'ready';
+  const item = await getUser(user);
+  const workspace = item?.member === true;
+  const running = workspace && item?.vm?.phase === 'ready';
   const fresh = Date.now() - session.createdAt < FRESH_MS;
-  const l = landing(user, { hasWorkspace: workspace, running, fresh });
+  const l = landing(user, { hasWorkspace: workspace, setup: setupStateOf(item), setupAt: item?.setupAt ?? '', running, fresh });
   return page('gekko_16', l.main, { nav: l.nav, script: l.script });
 }
 
@@ -403,6 +446,7 @@ export async function handler(event) {
   try {
     if (path === '/_gekko16/login') return await login(event);
     if (path === '/_gekko16/callback') return await callback(event);
+    if (path === '/_gekko16/relogin') return await relogin();
     if (path === '/_gekko16/unavailable') return unavailable();
     if (path === '/_gekko16/bye') {
       return page('ログアウトしました', notice('sleepy', 'おつかれさまでした',
@@ -420,6 +464,7 @@ export async function handler(event) {
     if (!user) {
       return path === '/_gekko16/status' ? json(401, { error: 'ログインしていない' }) : redirect('/_gekko16/login');
     }
+    if (path === '/_gekko16/setup') return method === 'POST' ? await setup(user, event) : redirect('/');
     if (path === '/_gekko16/start') return await start(user);
     if (path === '/_gekko16/status') return await status(user);
     if (path === '/_gekko16/settings' && method === 'GET') {

@@ -10,12 +10,17 @@
     "@aws-sdk/client-bedrock-agentcore": "^3.1189.0",
     "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1189.0",
     "@aws-sdk/client-cognito-identity": "^3.1189.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1189.0",
+    "@aws-sdk/client-dynamodb": "^3.1189.0",
+    "@aws-sdk/client-efs": "^3.1189.0",
+    "@aws-sdk/client-lambda": "^3.1189.0",
     "@aws-sdk/client-lambda-microvms": "^3.1189.0",
     "@aws-sdk/client-scheduler": "^3.1189.0",
     "@aws-sdk/client-secrets-manager": "^3.1189.0",
     "@aws-sdk/client-sqs": "^3.1189.0",
     "@aws-sdk/client-ssm": "^3.1189.0",
     "@aws-sdk/client-sts": "^3.1189.0",
+    "@aws-sdk/lib-dynamodb": "^3.1189.0",
     "@aws-sdk/signature-v4a": "^3.1138.0",
     "aws-jwt-verify": "^5.2.1"
   }

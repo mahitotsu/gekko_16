@@ -22,14 +22,18 @@ if [ ! -r "$SESSION" ]; then
   exit 1
 fi
 
-read -r USER_NAME REGION < <(python3 -I -c '
+read -r USER_NAME USER_SUB REGION < <(python3 -I -c '
 import json, sys
 s = json.load(open(sys.argv[1]))
-print(s["user"], s["region"])
+print(s["user"], s.get("sub", ""), s["region"])
 ' "$SESSION")
 # ランチャーが形を確かめた値だが、sed に渡す前にもう一度確かめる
 if ! [[ "$USER_NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
   echo "box-claude: session.json の利用者名の形が正しくない" >&2
+  exit 1
+fi
+if ! [[ "$USER_SUB" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  echo "box-claude: session.json の sub の形が正しくない" >&2
   exit 1
 fi
 
@@ -62,7 +66,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 PROFILE_DIR="$HOME/.config/gekko16/box"
 install -d -m 0700 "$PROFILE_DIR"
 install -m 0600 /opt/gekko16/box/policy.dw "$PROFILE_DIR/"
-SED_ARGS=(-e "s/@USER@/$USER_NAME/g")
+SED_ARGS=(-e "s#@STREAM@#$USER_NAME/$USER_SUB#g")
 if [ "$KEEP_GITHUB" = 0 ]; then
   SED_ARGS+=(-e '/^# BEGIN github$/,/^# END github$/d')
 fi

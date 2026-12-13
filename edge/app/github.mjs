@@ -7,17 +7,18 @@ import {
   BedrockAgentCoreClient, GetWorkloadAccessTokenForUserIdCommand, GetResourceOauth2TokenCommand,
   CompleteResourceTokenAuthCommand,
 } from '@aws-sdk/client-bedrock-agentcore';
-import { NAME, config } from './lib.mjs';
+import { SUB, config } from './lib.mjs';
 
 const agentcore = new BedrockAgentCoreClient({});
 // GitHub App ではスコープは使われない（権限はアプリの設定で決まる）。OAuth App に替えたときに push できる最小のスコープ
 const SCOPES = ['repo'];
 export const RETURN_PATH = '/_gekko16/github/callback';
 
-// ボールトの鍵になる利用者の ID。画面と仲介で同じ形にする
-function userIdOf(user) {
-  if (!NAME.test(user)) throw new Error('利用者名の形が正しくない');
-  return `gekko16-${user}`;
+// ボールトの鍵になる利用者の ID。Cognito の sub（アカウントごとの ID）で作る。画面と仲介で同じ形にする。
+// 利用者名ではないので、同じ名前で登録し直した人は、前の人の連携を使えない（実験 13）
+function userIdOf(sub) {
+  if (!SUB.test(sub ?? '')) throw new Error('sub の形が正しくない');
+  return `gekko16-${sub}`;
 }
 
 // 連携の設定（デプロイで GitHub App の Client ID を渡したときだけある）
@@ -25,10 +26,10 @@ export async function githubConfig() {
   return (await config()).github ?? null;
 }
 
-async function request(user, { force = false } = {}) {
+async function request(sub, { force = false } = {}) {
   const c = await config();
   const { workloadAccessToken } = await agentcore.send(new GetWorkloadAccessTokenForUserIdCommand({
-    workloadName: c.github.workloadName, userId: userIdOf(user),
+    workloadName: c.github.workloadName, userId: userIdOf(sub),
   }));
   return agentcore.send(new GetResourceOauth2TokenCommand({
     workloadIdentityToken: workloadAccessToken,
@@ -41,21 +42,21 @@ async function request(user, { force = false } = {}) {
 }
 
 // 連携済みならトークン、未連携なら null。未連携のときに返る認可 URL は捨てる（本人が画面で始める）
-export async function tokenOf(user) {
-  const r = await request(user);
+export async function tokenOf(sub) {
+  const r = await request(sub);
   return r.accessToken ?? null;
 }
 
 // 連携を始める。GitHub の認可 URL を返す（10 分有効）
-export async function startLink(user) {
-  const r = await request(user, { force: true });
+export async function startLink(sub) {
+  const r = await request(sub, { force: true });
   if (!r.authorizationUrl) throw new Error('認可 URL が返らなかった');
   return r.authorizationUrl;
 }
 
 // GitHub から戻ったあと。sessionUri の持ち主と、セッションの利用者が違えば、AgentCore が拒否する
-export async function completeLink(user, sessionUri) {
+export async function completeLink(sub, sessionUri) {
   await agentcore.send(new CompleteResourceTokenAuthCommand({
-    sessionUri, userIdentifier: { userId: userIdOf(user) },
+    sessionUri, userIdentifier: { userId: userIdOf(sub) },
   }));
 }

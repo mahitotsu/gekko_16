@@ -3,7 +3,7 @@
 **この文書の読み手:** 作業環境を使う開発者と、入口を用意する管理者。開発者の PC にはブラウザだけがあればよく、AWS の資格情報も道具も要らない。
 
 ## 要点
-- 管理者から渡された URL をブラウザで開くと、トップページが出る。ログインすると、開発環境（MicroVM の中の VS Code）、GitHub との連携、gekko_16 の紹介ページへ進める。
+- 招待のメールにある URL をブラウザで開くと、トップページが出る。ログインすると、開発環境（MicroVM の中の VS Code）、GitHub との連携、gekko_16 の紹介ページへ進める。
 - VS Code は `https://<ドメイン>/code/` にある。
 - 作業環境が止まっていれば、起動待ちの画面が出て、自動で起動する。通常は 1 分ほどで使い始められる。
 - GitHub は、ブラウザの画面のボタン 1 つで連携する。鍵を発行したり貼り付けたりしない。Claude の推論は Bedrock で、鍵は要らない。
@@ -11,9 +11,16 @@
 ## 開発者の手順
 
 ### 使い始める
-1. 管理者から渡された URL（`https://<ドメイン>/`）を開き、「ログインする」を押す。
-2. ログインの画面で、管理者から渡された利用者名と、自分で決めたパスワードを入れる。トップページに戻る。
-3. 「開発環境に入る」を押す。起動待ちの画面が出たら、そのまま待つ。通常は 1 分ほどで VS Code に切り替わる。タブを閉じても、起動は続く。
+1. 招待のメールを開く。メールには、入口の URL（`https://<ドメイン>/`）、利用者名、仮のパスワードがある。仮のパスワードは 7 日で切れる。切れたら、管理者に送り直してもらう。
+2. URL を開き、「ログインする」を押す。ログインの画面は英語で、利用者名と仮のパスワードを入れて **Sign in** を押す。続けて新しいパスワードを決める画面が出るので、決めるとトップページに戻る。パスワードは 12 文字以上で、英大文字・英小文字・数字・記号を含める。
+3. 初回だけ、「作業環境を初期化する」の「初期化する」を押す。経過の秒数が出て、済むとページが切り替わる。通常は 1 分ほどで済む。うまくいかなかったと出たら、もう一度押す。3 分を超えて進まないときは、管理者に連絡する。
+4. 「開発環境に入る」を押す。起動待ちの画面が出たら、そのまま待つ。通常は 1 分ほどで VS Code に切り替わる。タブを閉じても、起動は続く。
+
+閲覧だけの利用者には、手順 3 と 4 はない。トップページには「この利用者には、作業環境がありません」と出て、紹介ページだけを見られる。
+
+パスワードを忘れたら、ログインの画面の **Forgot your password?** を押す。招待のメールを受け取ったアドレスに届く確認コードで、新しいパスワードを決める。
+
+「ログインに失敗しました」の画面で「もう一度ログインする」を押しても、ログインの画面が出ないことがある。そのときは、ブラウザのシークレットウィンドウで URL を開いてログインする。
 
 `https://<ドメイン>/code/` をブックマークしておけば、トップページを通らずに VS Code を開ける。
 
@@ -63,19 +70,20 @@ docker run --rm -p 8080:80 $R/nginx:alpine
 ## 管理者の手順
 
 ### 用意する
-1. 利用者を決めて、2 つのスタックをデプロイする。
+手順のコマンドは、どれもリポジトリの最上位で実行する。
+
+1. 2 つのスタックをデプロイする。利用者は、デプロイの後に登録する（[利用者を登録する](#利用者を登録する)）。
    ```sh
-   cd infra
-   npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob
+   (cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge)
    ```
 2. ログインの途中のクッキーに署名する鍵を作る。鍵の値は表示されない。セッションのクッキーはセッション ID 方式で、この鍵を使わない。
    ```sh
    (cd edge/app && npm install)
    node edge/setup-key.mjs
    ```
-3. 出力の `Url` を、利用者に渡す。
+3. 利用者を登録する。招待のメールに、入口の URL が入る。
 
-GitHub との連携を使うときは、先に GitHub App を作る。
+GitHub との連携を使うときは、利用者を招待する前に GitHub App を作る。
 1. GitHub の **Settings** → **Developer settings** → **GitHub Apps** → **New GitHub App** で、次のように作る。
    - **Homepage URL:** 入口の URL。
    - **Expire user authorization tokens:** チェックしたまま。
@@ -84,7 +92,7 @@ GitHub との連携を使うときは、先に GitHub App を作る。
 2. App の **Install App** から、利用者が使うリポジトリのあるアカウントにインストールする。ほかのアカウントや Organization に入れるときは、App を公開（**Make public**）する。
 3. App の Client ID を付けてデプロイする。付け忘れると、GitHub の資源が消える。
    ```sh
-   npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob -c githubClientId=<Client ID>
+   (cd infra && npx cdk deploy Gekko16Workspace Gekko16Edge -c githubClientId=<Client ID>)
    ```
 4. 出力の `GithubCallbackUrl` を、App の **Callback URL** に登録する。
 5. App で **Generate a new client secret** を押し、値を Secrets Manager の `gekko16/github-app` に入れる。値は画面にも履歴にも残さない。
@@ -93,19 +101,35 @@ GitHub との連携を使うときは、先に GitHub App を作る。
      --secret-id gekko16/github-app --secret-string "{\"clientSecret\":\"$S\"}"; unset S
    ```
 
-作業環境を持たない閲覧だけの利用者（デモを見せるリーダーなど）は、`-c viewers=<名前>[,<名前>...]` で足す。閲覧だけの利用者は、ログインしてトップページと紹介ページ（`/about/`）を見られる。開発環境と GitHub との連携は使えない。パスワードは、下の手順で同じように決める。
+### 利用者を登録する
+利用者の登録と削除は、[admin-user.mjs](admin-user.mjs) で行う。デプロイは要らない。リージョンは ap-northeast-1 に固定してある。このスクリプトはパスワードを扱わない。仮のパスワードは Cognito が作ってメールで送り、管理者は見ない。
+
+手元の管理者の資格情報で動かす。次の操作の権限が要る。
+
+- Cognito のユーザープールの管理（`Admin*`、`ListUsers`）
+- Parameter Store の `/gekko16/edge/config` の読み取り
+- DynamoDB の表 `gekko16-users` の読み書き
+- Lambda の `gekko16-efs-janitor` の呼び出しと、EFS の `DeleteAccessPoint`
+- Lambda MicroVMs の取得と終了
+- CloudFront KeyValueStore の読み書き（us-east-1）
+
 ```sh
-npx cdk deploy Gekko16Workspace Gekko16Edge -c users=alice,bob -c viewers=carol
+(cd edge/app && npm install)
+node edge/admin-user.mjs add <名前> <メール>
 ```
 
-### 利用者のパスワードを決める
-パスワードは、利用者本人が自分のターミナルで決める。管理者は値を見ない。`UserPoolId` はデプロイの出力にある。
-```sh
-read -rs -p 'password: ' P; echo
-aws cognito-idp admin-set-user-password --user-pool-id <UserPoolId> --username alice --password "$P" --permanent
-unset P
-```
-パスワードは 12 文字以上で、英大文字・英小文字・数字・記号を含める。
+| コマンド | すること |
+|---|---|
+| `add <名前> <メール>` | 招待する。作業環境を持てるグループ `workspace` に入れる |
+| `add <名前> <メール> --viewer` | 閲覧だけの利用者（デモを見せるリーダーなど）を招待する。トップページと紹介ページ（`/about/`）を見られ、開発環境と GitHub との連携は使えない |
+| `resend <名前>` | 招待のメールを送り直す。仮のパスワードが切れたときに使う |
+| `remove <名前>` | グループから外し、ユーザーを無効にする。作業ディレクトリは残す。動いている作業環境は止めず、最長 8 時間動く。すぐに止めるときは `delete` を使う |
+| `delete <名前>` | 利用者とデータを消す。作業環境を終了し、入口のセッション、EFS のフォルダとアクセスポイント、利用者の表の項目、Cognito のユーザーの順に消す |
+| `delete <名前> --legacy-folder` | `delete` に加えて、前の版のフォルダ（`/users/<名前>`）も消す |
+| `list` | 利用者と、初期化の状態を出す |
+| `folders` | EFS の `/users` の下のフォルダを出す |
+
+利用者名は、英小文字・数字・ハイフンの 32 文字以内にする。`delete` は、GitHub との連携（ボールトのトークン）を消さない。同じ名前で登録し直しても、新しいアカウントは別の ID（Cognito の sub）を持つので、前の人の作業ディレクトリと GitHub の連携には届かない。
 
 ### Claude Code の拡張を更新する
 1. Marketplace から最新の版と SHA-256 を取り、`image/versions.env` を書き換える。版を指定するときは、引数に版を渡す。
@@ -114,8 +138,7 @@ unset P
    ```
 2. 作業環境のスタックをデプロイして、イメージを作り直す。
    ```sh
-   cd infra
-   npx cdk deploy Gekko16Workspace -c users=alice,bob
+   (cd infra && npx cdk deploy Gekko16Workspace)
    ```
 3. 利用者の作業環境は、次に新しく起動したときから新しい版になる。一時停止から再開した作業環境は、前の版のままである。
 
@@ -149,9 +172,9 @@ unset P
 
 ### 仕組みを知る
 - CloudFront の関数が、セッションのクッキー（セッション ID）のハッシュで KVS のセッションの行を引き、利用者を決める。そのうえで、KVS から本人の MicroVM の行き先と入口のトークンを引き、要求に付けて中継する。クッキーのない要求は、MicroVM に届かない。
-- 起動とトークンの更新は、SQS（FIFO）とワーカーの Lambda が行う。トークンは 45 分ごとに発行し直す。作業環境が止まると、KVS の行を消す。
+- 初期化、起動、トークンの更新は、SQS（FIFO）とワーカーの Lambda が行う。利用者と MicroVM の記録は、DynamoDB の表 `gekko16-users` と `gekko16-microvms` に置く。トークンは 45 分ごとに発行し直す。作業環境が止まると、KVS の行を消す。
 - ワーカーは、操作用のロールを、利用者名を SourceIdentity にして引き受ける。CloudTrail では、`RunMicrovm` などを利用者ごとに辿れる。
 - 作業環境が予定外に終わると、KVS の行は次の更新まで残る。そのとき中継が 5xx になるので、CloudFront のエラー応答で `/_gekko16/unavailable` を返し、起動待ちの画面へ送る。
-- GitHub との連携は、画面の Lambda が、セッションのクッキーで決めた本人として AgentCore Identity で始めて完了させる。作業環境は、トークンの仲介（IAM 認証の関数 URL）を実行ロールで呼んで受け取る。仲介は、呼び出し元のロールで利用者を決める。作業環境の実行ロールは、AgentCore Identity を直接は呼べない（[設計書 5-5](../docs/design.md#github-のトークンはボタン-1-つの連携で得てagentcore-identity-に置く)）。
+- GitHub との連携は、画面の Lambda が、セッションのクッキーで決めた本人として AgentCore Identity で始めて完了させる。作業環境は、トークンの仲介（IAM 認証の関数 URL）を実行ロールで呼んで受け取る。実行ロールは全員で 1 つなので、仲介は、呼び出し元のセッション名にある MicroVM の ID を、ワーカーが書いた記録と照らし合わせて利用者を決める。作業環境の実行ロールは、AgentCore Identity を直接は呼べない（[設計書 5-5](../docs/design.md#github-のトークンはボタン-1-つの連携で得てagentcore-identity-に置く)）。
 - VS Code には、ビルドのときに手を入れている。workspace trust の確認を切り、Marketplace の URL を空にしている。VS Code の版を上げると、手直しが効かなくなりうる。ビルドは、書き換えた箇所の数が合わなければ止まる（[設計書 5-2](../docs/design.md#5-2-ui-は公式のブラウザ版-vs-code-を第一候補にしライセンスの確認を条件にする)）。
 - ログは、`/gekko16/edge/web`、`/gekko16/edge/worker`、`/gekko16/edge/broker`（トークンの受け渡し）、CloudFront のアクセスログ（S3）にある。

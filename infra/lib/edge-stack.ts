@@ -13,20 +13,20 @@ import {
   aws_cloudfront as cloudfront, aws_cloudfront_origins as origins, aws_cognito as cognito, aws_iam as iam,
   aws_lambda as lambda, aws_lambda_event_sources as sources, aws_logs as logs, aws_s3 as s3, aws_s3_deployment as s3deploy,
   aws_scheduler as scheduler, aws_secretsmanager as secretsmanager, aws_sqs as sqs, aws_ssm as ssm,
-  aws_bedrockagentcore as agentcore,
+  aws_bedrockagentcore as agentcore, aws_dynamodb as dynamodb,
 } from 'aws-cdk-lib';
 import type { StackProps } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
+import { BROKER_URL_PARAMETER, WORKSPACE_CONFIG_PARAMETER } from './workspace-stack.ts';
 
 export interface EdgeStackProps extends StackProps {
-  readonly users: string[];
-  // 閲覧だけの利用者。ログインして案内と紹介ページを見られるが、作業環境は割り当てない
-  readonly viewers?: string[];
   readonly imageArn: string;
   readonly connectorArn: string;
-  readonly executionRoleArns: string[];
+  // 全員で共有する実行ロール
+  readonly executionRoleArn: string;
   readonly secretsKeyArn: string;
   readonly fileSystemArn: string;
+  readonly fileSystemId: string;
   // 試験のときだけ縮める（E-11）。既定は 3600 秒と 45 分
   readonly idleSeconds?: number;
   readonly refreshMinutes?: number;
@@ -42,6 +42,8 @@ const GITHUB_WORKLOAD = 'gekko16-workspace';
 const GITHUB_PROVIDER = 'gekko16-github';
 const GITHUB_SECRET = 'gekko16/github-app';
 const GITHUB_RETURN_PATH = '/_gekko16/github/callback';
+// 作業環境を持てる人の Cognito のグループ。グループの外の人は、案内と紹介ページだけを見られる
+const WORKSPACE_GROUP = 'workspace';
 
 // ログインの画面（Cognito の classic hosted UI）の見た目。使えるクラスと属性は Cognito が決めている。CSS は 3 KB まで
 const LOGIN_CSS = [
@@ -95,6 +97,25 @@ export class EdgeStack extends Stack {
       deadLetterQueue: { queue: dlq, maxReceiveCount: 3 },
     });
 
+    // ---- 利用者と MicroVM の記録（実験 13）
+    //   users    … 利用者名 → グループの一員か、初期化の状態、アクセスポイント、MicroVM の状態。画面の Lambda とワーカーが書く
+    //   microvms … MicroVM の ID の先頭 40 文字 → 利用者、アクセスポイント。書くのはワーカーだけで、仲介は読むだけ。
+    //              仲介は、実行ロールのセッション名（Lambda-microvmsExecutor-<ID の先頭 40 文字>）でこの表を引き、利用者を決める
+    const usersTable = new dynamodb.TableV2(this, 'UsersTable', {
+      tableName: 'gekko16-users',
+      partitionKey: { name: 'user', type: dynamodb.AttributeType.STRING },
+      billing: dynamodb.Billing.onDemand(),
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const microvmsTable = new dynamodb.TableV2(this, 'MicrovmsTable', {
+      tableName: 'gekko16-microvms',
+      partitionKey: { name: 'key', type: dynamodb.AttributeType.STRING },
+      billing: dynamodb.Billing.onDemand(),
+      timeToLiveAttribute: 'expiresAt',
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+
     const code = lambda.Code.fromAsset(path.join(ROOT, 'app'));
     const common = {
       runtime: lambda.Runtime.NODEJS_24_X,
@@ -113,8 +134,9 @@ export class EdgeStack extends Stack {
     });
     web.addToRolePolicy(new iam.PolicyStatement({
       actions: ['ssm:GetParameter'],
-      resources: [param(CONFIG_PARAMETER), param(SESSION_KEY_PARAMETER), param('/gekko16/users/*/microvm')],
+      resources: [param(CONFIG_PARAMETER), param(SESSION_KEY_PARAMETER)],
     }));
+    usersTable.grantReadWriteData(web);
     queue.grantSendMessages(web);
     // セッションの行（s:<ハッシュ>、u:<利用者>:session）を、ログインで書き、ログアウトで消し、要求ごとに読む
     web.addToRolePolicy(new iam.PolicyStatement({
@@ -144,16 +166,20 @@ export class EdgeStack extends Stack {
       resources: [props.imageArn, `${props.imageArn}:*`],
     }));
     operatorRole.addToPolicy(new iam.PolicyStatement({ actions: ['lambda:PassNetworkConnector'], resources: ['*'] }));
-    operatorRole.addToPolicy(new iam.PolicyStatement({ actions: ['iam:PassRole'], resources: props.executionRoleArns }));
+    operatorRole.addToPolicy(new iam.PolicyStatement({ actions: ['iam:PassRole'], resources: [props.executionRoleArn] }));
     workerRole.addToPolicy(new iam.PolicyStatement({
       actions: ['sts:AssumeRole', 'sts:SetSourceIdentity'], resources: [operatorRole.roleArn],
     }));
     workerRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['ssm:GetParameter'],
-      resources: [param(CONFIG_PARAMETER), param('/gekko16/users/*/config'), param('/gekko16/users/*/microvm')],
+      actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER), param(WORKSPACE_CONFIG_PARAMETER)],
     }));
+    usersTable.grantReadWriteData(workerRole);
+    microvmsTable.grantWriteData(workerRole);
+    // 初期化: 利用者のアクセスポイントを作る（パスは /users/<利用者>。ワーカーのコードが決める）
+    const accessPointArns = `arn:${Aws.PARTITION}:elasticfilesystem:${Aws.REGION}:${Aws.ACCOUNT_ID}:access-point/*`;
     workerRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['ssm:PutParameter'], resources: [param('/gekko16/users/*/microvm')],
+      actions: ['elasticfilesystem:CreateAccessPoint', 'elasticfilesystem:DescribeAccessPoints'],
+      resources: [props.fileSystemArn, accessPointArns],
     }));
     workerRole.addToPolicy(new iam.PolicyStatement({
       actions: ['cloudfront-keyvaluestore:DescribeKeyValueStore', 'cloudfront-keyvaluestore:UpdateKeys'],
@@ -274,14 +300,29 @@ export class EdgeStack extends Stack {
       distributionPaths: ['/about/*'],
     });
 
-    // ---- Cognito（自己登録なし。利用者のパスワードは、利用者が自分で設定する）
+    // ---- Cognito（自己登録なし）。管理者が edge/admin-user.mjs で利用者名とメールを登録すると、Cognito が仮のパスワードを
+    //      招待メールで送る（管理者は値を見ない）。利用者は初回のログインで、自分のパスワードに変える。忘れたら、メールで再設定する
     const pool = new cognito.UserPool(this, 'Users', {
       userPoolName: 'gekko16-users',
       selfSignUpEnabled: false,
       signInAliases: { username: true },
       featurePlan: cognito.FeaturePlan.LITE,
-      passwordPolicy: { minLength: 12 },
-      accountRecovery: cognito.AccountRecovery.NONE,
+      passwordPolicy: { minLength: 12, tempPasswordValidity: Duration.days(7) },
+      accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      userInvitation: {
+        emailSubject: 'gekko_16 の作業環境に招待されました',
+        emailBody: [
+          'gekko_16 の作業環境に招待されました。',
+          '',
+          `入口: https://${dist.distributionDomainName}/`,
+          '利用者名: {username}',
+          '仮のパスワード: {####}',
+          '',
+          '「ログインする」から入り、仮のパスワードでログインしてください。',
+          '最初のログインで、自分のパスワード（12 文字以上、英大文字・英小文字・数字・記号を含む）に変えます。',
+          '仮のパスワードは 7 日で使えなくなります。そのときは管理者に連絡してください。',
+        ].join('<br>'),
+      },
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const domain = pool.addDomain('Domain', {
@@ -298,7 +339,8 @@ export class EdgeStack extends Stack {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID],
         callbackUrls: [`https://${dist.distributionDomainName}/_gekko16/callback`],
-        logoutUrls: [`https://${dist.distributionDomainName}/_gekko16/bye`],
+        // /_gekko16/login は、ログインに失敗したときに、Cognito のセッションを消してからログインし直すため（/_gekko16/relogin）
+        logoutUrls: [`https://${dist.distributionDomainName}/_gekko16/bye`, `https://${dist.distributionDomainName}/_gekko16/login`],
       },
       idTokenValidity: Duration.hours(1),
       preventUserExistenceErrors: true,
@@ -441,8 +483,9 @@ export class EdgeStack extends Stack {
         logGroup: brokerLogs, environment: { ...common.environment, ACCOUNT_ID: Aws.ACCOUNT_ID },
       });
       broker.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER), param('/gekko16/users/*/config')],
+        actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER)],
       }));
+      microvmsTable.grantReadData(broker);
       // ---- EFS のマウント用のロール（実験 12）。仲介だけが、タグ ap（本人のアクセスポイントの ID）と
       //      SourceIdentity（利用者名）を付けて引き受ける。権限は、タグと同じアクセスポイント経由のマウントと書き込みだけ
       const mountRole = new iam.Role(this, 'EfsMountRole', {
@@ -477,17 +520,15 @@ export class EdgeStack extends Stack {
       const brokerUrl = broker.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
       // 実行ロールは、仲介を呼べるだけ。AgentCore Identity の権限は持たない。
       // 関数 URL の呼び出しには、InvokeFunctionUrl と InvokeFunction の両方が要る
-      props.users.forEach((user, i) => {
-        const role = iam.Role.fromRoleArn(this, `ExecRole-${user}`, props.executionRoleArns[i], { mutable: true });
-        role.addToPrincipalPolicy(new iam.PolicyStatement({
-          actions: ['lambda:InvokeFunctionUrl', 'lambda:InvokeFunction'],
-          resources: [broker.functionArn],
-        }));
-        new ssm.StringParameter(this, `GithubBroker-${user}`, {
-          parameterName: `/gekko16/users/${user}/github-broker`,
-          description: 'gekko16: the URL where the workspace gets its GitHub token',
-          stringValue: brokerUrl.url,
-        });
+      const execRole = iam.Role.fromRoleArn(this, 'ExecRole', props.executionRoleArn, { mutable: true });
+      execRole.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ['lambda:InvokeFunctionUrl', 'lambda:InvokeFunction'],
+        resources: [broker.functionArn],
+      }));
+      new ssm.StringParameter(this, 'BrokerUrl', {
+        parameterName: BROKER_URL_PARAMETER,
+        description: 'gekko16: the URL where the workspace gets its GitHub token and EFS credentials',
+        stringValue: brokerUrl.url,
       });
       new CfnOutput(this, 'GithubCallbackUrl', {
         value: provider.attrCallbackUrl,
@@ -497,11 +538,10 @@ export class EdgeStack extends Stack {
       new CfnOutput(this, 'GithubWorkloadArn', { value: workload.attrWorkloadIdentityArn });
     }
 
-    for (const user of [...props.users, ...(props.viewers ?? [])]) {
-      new cognito.CfnUserPoolUser(this, `User-${user}`, {
-        userPoolId: pool.userPoolId, username: user, messageAction: 'SUPPRESS',
-      });
-    }
+    new cognito.CfnUserPoolGroup(this, 'WorkspaceGroup', {
+      userPoolId: pool.userPoolId, groupName: WORKSPACE_GROUP,
+      description: 'gekko16: users who have a workspace. Others can only read the guide and the about page',
+    });
 
     // ---- 2 つの Lambda が実行時に読む設定（秘密は入れない）。ここに置くのは、配布と Cognito の循環を切るため
     new ssm.StringParameter(this, 'Config', {
@@ -513,8 +553,11 @@ export class EdgeStack extends Stack {
         clientId: client.userPoolClientId,
         clientSecretArn: clientSecret.secretArn,
         userPoolId: pool.userPoolId,
-        users: props.users,
-        viewers: props.viewers ?? [],
+        workspaceGroup: WORKSPACE_GROUP,
+        usersTable: usersTable.tableName,
+        microvmsTable: microvmsTable.tableName,
+        workspaceConfigParameter: WORKSPACE_CONFIG_PARAMETER,
+        fileSystemId: props.fileSystemId,
         kvsArn: kvs.keyValueStoreArn,
         queueUrl: queue.queueUrl,
         queueArn: queue.queueArn,
