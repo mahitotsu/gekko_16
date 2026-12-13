@@ -1,0 +1,90 @@
+{
+  "kind": "sequence",
+  "title": "GitHub MCP の呼び出しの流れ（推奨の形）",
+  "desc": "Box の中の Claude Code は、資格情報なしで MCP の要求を出す。Box のゲートウェイが、宛先とツールを判定し、実行ロールで署名する。中継の Lambda は、IAM が検証した呼び出し元のロールの ARN で利用者を特定し、AgentCore Identity のボールトからその利用者の GitHub のトークンを取る。許可リストで判定してから、トークンを付けてリモートの GitHub MCP に送る。git の仲介 Lambda も同じボールトの同じトークンを使う。",
+  "participants": [
+    {
+      "id": "cc",
+      "name": "Claude Code",
+      "sub": "Box の中"
+    },
+    {
+      "id": "box",
+      "name": "Box",
+      "sub": "ゲートウェイ",
+      "cls": "k1"
+    },
+    {
+      "id": "px",
+      "name": "中継 Lambda",
+      "sub": "ロールで利用者"
+    },
+    {
+      "id": "ac",
+      "name": "AgentCore",
+      "sub": "ボールト"
+    },
+    {
+      "id": "gh",
+      "name": "GitHub MCP",
+      "sub": "リモート"
+    }
+  ],
+  "items": [
+    {
+      "from": "cc",
+      "to": "box",
+      "label": "ツールを呼ぶ"
+    },
+    {
+      "note": {
+        "over": [
+          "box"
+        ],
+        "text": "宛先とツールを判定"
+      }
+    },
+    {
+      "from": "box",
+      "to": "px",
+      "label": "転送（署名）"
+    },
+    {
+      "from": "px",
+      "to": "ac",
+      "label": "利用者の分を求める"
+    },
+    {
+      "from": "ac",
+      "to": "px",
+      "label": "トークン",
+      "type": "return"
+    },
+    {
+      "note": {
+        "over": [
+          "px"
+        ],
+        "text": "許可リストで判定"
+      }
+    },
+    {
+      "from": "px",
+      "to": "gh",
+      "label": "トークンを付けて送る"
+    },
+    {
+      "from": "gh",
+      "to": "px",
+      "label": "結果",
+      "type": "return"
+    },
+    {
+      "from": "px",
+      "to": "cc",
+      "label": "結果",
+      "type": "return"
+    }
+  ],
+  "note": "実線は呼び出し、破線は戻り。Gateway を前に置く形（6 節の A）では、Box と中継の間に Gateway が入る。"
+}

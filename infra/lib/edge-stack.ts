@@ -282,9 +282,11 @@ export class EdgeStack extends Stack {
       cognitoDomain: { domainPrefix: `gekko16-${this.node.addr.slice(0, 10)}` },
       managedLoginVersion: cognito.ManagedLoginVersion.CLASSIC_HOSTED_UI,
     });
+    // 認可コードをトークンに換えるのは画面の Lambda（BFF）なので、秘密を持つコンフィデンシャルクライアントにする。
+    // PKCE も続けて使う。ブラウザに渡るのは認可コードだけで、トークンは画面の Lambda の外に出ない
     const client = pool.addClient('Browser', {
       userPoolClientName: 'gekko16-browser',
-      generateSecret: false,
+      generateSecret: true,
       authFlows: {},
       oAuth: {
         flows: { authorizationCodeGrant: true },
@@ -295,6 +297,18 @@ export class EdgeStack extends Stack {
       idTokenValidity: Duration.hours(1),
       preventUserExistenceErrors: true,
     });
+    // クライアントの秘密は Secrets Manager に置き、画面の Lambda だけが読む。値は CDK のカスタムリソースが
+    // Cognito から読む（フィーチャーフラグ logUserPoolClientSecretValue が無効なので、そのログには出ない）
+    const clientSecret = new secretsmanager.Secret(this, 'CognitoClientSecret', {
+      secretName: 'gekko16/cognito-client',
+      description: 'gekko16: Cognito app client secret. Only the web Lambda (BFF) reads it',
+      secretStringValue: client.userPoolClientSecret,
+    });
+    // 権限は名前で書く（秘密の ARN を参照すると、秘密 → クライアント → CloudFront → 画面の Lambda と循環するため）
+    web.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [`arn:${Aws.PARTITION}:secretsmanager:${Aws.REGION}:${Aws.ACCOUNT_ID}:secret:gekko16/cognito-client-??????`],
+    }));
     // ---- ID プール: ID トークンを、本人の利用者名をタグに持つ一時的な資格情報に換える。
     //      このロールは、本人のパスにだけ、秘密の鍵で書ける（タグ username を IAM と KMS の条件で照らす）。
     //      実験 10 で PAT の登録をやめたので、画面からは使っていない。確かめ終わったら消す
@@ -459,6 +473,7 @@ export class EdgeStack extends Stack {
         domain: dist.distributionDomainName,
         cognitoDomain: domain.baseUrl(),
         clientId: client.userPoolClientId,
+        clientSecretArn: clientSecret.secretArn,
         userPoolId: pool.userPoolId,
         users: props.users,
         viewers: props.viewers ?? [],

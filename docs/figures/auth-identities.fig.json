@@ -1,0 +1,36 @@
+{
+  "kind": "grid",
+  "title": "身元と資格情報の地図",
+  "desc": "人はブラウザで Cognito にログインし、画面の Lambda が ID トークンを検証して捨て、自前のセッションのクッキーに換える。作業環境には、人の身元は届かない。MicroVM は実行ロールの一時的な資格情報を持ち、Box のゲートウェイが Box の外で署名する。GitHub のトークンは、仲介の Lambda が呼び出し元のロールで利用者を特定してボールトから取り、MicroVM の Box の外に渡す。Box のゲートウェイが git の要求に付ける。Box の中の Claude Code は資格情報を持たない。MCP の中継は計画で、GitHub MCP に直接トークンを付ける。",
+  "nodes": [
+    { "id": "dev", "row": 0, "col": 0, "shape": "actor", "lines": ["開発者", "ブラウザ"] },
+    { "id": "cog", "row": 0, "col": 1, "icon": "icons/cognito.svg", "lines": ["Cognito", "ID トークン"] },
+    { "id": "web", "row": 0, "col": 2, "icon": "icons/lambda.svg", "lines": ["画面の Lambda", "クッキーに換える"] },
+    { "id": "cf", "row": 1, "col": 0, "icon": "icons/cloudfront.svg", "lines": ["CloudFront", "入口のトークン"] },
+    { "id": "aws", "row": 1, "col": 2, "icon": "icons/bedrock.svg", "lines": ["AWS のサービス", "Bedrock など"] },
+    { "id": "vsc", "row": 2, "col": 0, "lines": ["VS Code", "Box の外"] },
+    { "id": "box", "row": 2, "col": 1, "lines": ["Box の外の部品", "ゲートウェイとラッパー"], "cls": "k1" },
+    { "id": "own", "row": 2, "col": 2, "icon": "icons/lambda.svg", "lines": ["自前の Lambda", "ARN で利用者"] },
+    { "id": "claude", "row": 3, "col": 0, "lines": ["Claude Code", "資格情報なし"], "cls": "k2" },
+    { "id": "gh", "row": 3, "col": 1, "lines": ["GitHub", "git と MCP"] },
+    { "id": "vault", "row": 3, "col": 2, "lines": ["AgentCore Identity", "ボールト"] }
+  ],
+  "edges": [
+    { "from": "dev", "to": "cog", "label": "ログイン" },
+    { "from": "cog", "to": "web", "label": "ID トークン" },
+    { "from": "dev", "to": "cf", "label": "クッキー" },
+    { "from": "cf", "to": "vsc", "label": "中継" },
+    { "from": "vsc", "to": "claude", "label": "Box で動かす" },
+    { "from": "claude", "to": "box", "label": "要求" },
+    { "from": "box", "to": "aws", "label": "SigV4" },
+    { "from": "box", "to": "own", "label": "トークンを取る" },
+    { "from": "own", "to": "vault", "label": "利用者の分" },
+    { "from": "box", "to": "gh", "label": "git" },
+    { "from": "own", "to": "gh", "label": "MCP（計画）", "dotted": true }
+  ],
+  "legend": [
+    { "cls": "k1", "name": "資格情報を付ける場所" },
+    { "cls": "k2", "name": "資格情報を持たない場所" }
+  ],
+  "note": "実線は要求の向き、点線は計画。GitHub のトークンは Box の外にだけ届く。Cognito のトークンは作業環境に届かない。"
+}

@@ -15,6 +15,7 @@
 import crypto from 'node:crypto';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
+import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import {
   SESSION_COOKIE, SESSION_SECONDS, config, readState, signSession, verifySession, signLogin, verifyLogin, log,
 } from './lib.mjs';
@@ -28,6 +29,7 @@ const ID_COOKIE = 'gekko16i';
 // ログインの後の戻り先。state の末尾に印を付けて運ぶ（印のないときはトップページ）
 const BACK = { settings: { mark: '~s', to: '/_gekko16/settings' }, code: { mark: '~c', to: '/code/' }, about: { mark: '~a', to: '/about/' } };
 const sqs = new SQSClient({});
+const secrets = new SecretsManagerClient({});
 let verifier;
 
 function cookieOf(event, name) {
@@ -83,6 +85,16 @@ async function login(event) {
     [setCookie(LOGIN_COOKIE, await signLogin(state, codeVerifier), 600, '/_gekko16/')]);
 }
 
+// Cognito のクライアントの秘密。ログに出さず、Lambda のメモリにだけ置く
+let cachedClientSecret;
+async function clientSecret(c) {
+  if (!cachedClientSecret) {
+    const r = await secrets.send(new GetSecretValueCommand({ SecretId: c.clientSecretArn }));
+    cachedClientSecret = r.SecretString;
+  }
+  return cachedClientSecret;
+}
+
 async function callback(event) {
   const c = await config();
   const q = event.queryStringParameters ?? {};
@@ -91,9 +103,11 @@ async function callback(event) {
     return page('ログインをやり直してください', notice('worried', 'ログインをやり直してください',
       `<p class="muted">ログインの途中の情報が合いませんでした。</p>${LOGIN_AGAIN}`));
   }
+  // コンフィデンシャルクライアントとして、クライアントの秘密を Basic 認証で送る（client_secret_basic）
+  const basic = Buffer.from(`${c.clientId}:${await clientSecret(c)}`).toString('base64');
   const r = await fetch(`${c.cognitoDomain}/oauth2/token`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${basic}` },
     body: new URLSearchParams({
       grant_type: 'authorization_code', client_id: c.clientId, code: q.code,
       redirect_uri: `https://${c.domain}/_gekko16/callback`, code_verifier: pending.verifier,

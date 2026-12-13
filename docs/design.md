@@ -67,7 +67,7 @@ MicroVM の URL へ届くには、IAM で発行する認証トークンが要る
 
 1. **利用者を決める:** 関数は、署名付きのクッキー（利用者名、期限、HMAC）だけで利用者を決める。URL や本文の値は使わない。クッキーがないか、署名が合わなければ、ログインの画面へ送る。どちらの場合も、要求は MicroVM に届かない。
 2. **行き先を取り出す:** 関数は、CloudFront の KeyValueStore（KVS）から、本人の MicroVM のエンドポイントと入口のトークンを取り出す。要求の行き先を本人の MicroVM に差し替え、トークンのヘッダーを付けて中継する。利用者が送った同じ名前のヘッダーは捨てる。
-3. **ログインする:** CloudFront は、`/code/*`（VS Code）だけを関数に通して MicroVM へ中継する。トップページの `/` と `/_gekko16/*` は、画面の Lambda の関数 URL に送る。紹介ページの `/about/*` は、別の関数で同じクッキーを確かめてから、S3 の静的なページを返す。VS Code は serve-web の `--server-base-path` で `/code/` に置く。Lambda は、Amazon Cognito のログイン（認可コードと PKCE）を済ませ、クッキーを発行する。クッキーの期限は、MicroVM の最長と同じ 8 時間にする。
+3. **ログインする:** CloudFront は、`/code/*`（VS Code）だけを関数に通して MicroVM へ中継する。トップページの `/` と `/_gekko16/*` は、画面の Lambda の関数 URL に送る。紹介ページの `/about/*` は、別の関数で同じクッキーを確かめてから、S3 の静的なページを返す。VS Code は serve-web の `--server-base-path` で `/code/` に置く。Lambda は、Amazon Cognito のログイン（認可コードと PKCE。クライアントの秘密を持つコンフィデンシャルクライアント）を済ませ、クッキーを発行する。Cognito のトークンはブラウザに渡さず、利用者名を取り出したら捨てる（[認証と認可の方式](auth.md#画面の-lambda-は-bff-でトークンをブラウザに渡さない)）。クッキーの期限は、MicroVM の最長と同じ 8 時間にする。
 4. **起動する:** KVS に行き先がなければ、起動待ちの画面を出す。画面の Lambda は、SQS FIFO に起動の指示を入れるだけである。ワーカーの Lambda が、MicroVM を起動または再開し、入口のトークンを発行して KVS に書く。同じ利用者の指示は順に処理されるので、タブを 2 つ開いても 1 台しか起動しない。タブを閉じても、起動は最後まで進む。
 5. **更新する:** 入口のトークンは最長 60 分なので、ワーカーが 45 分ごとに発行し直す。EventBridge Scheduler の 1 回だけの予約で、次の更新を入れる。期限が切れても、つながっている WebSocket は切れない。
 6. **片付ける:** MicroVM の状態の変化は、EventBridge に通知されない。そこで、ワーカーが予約のたびに状態を問い合わせ、一時停止か終了していれば、KVS の行を消して予約をやめる。動いている MicroVM がなければ、予約も書き込みも起きない。
@@ -180,7 +180,7 @@ Anthropic のモデルを Bedrock で初めて使うときは、アカウント�
 トークンを読み書きできるのは、利用者を確かに決められる 2 つの Lambda だけにする。AgentCore Identity の `GetWorkloadAccessTokenForUserId` は、渡された利用者の ID を検証しない（[AWS 管理ポリシーの注意](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-iam-awsmanpol.html)）。この権限を作業環境の実行ロールに与えると、alice の環境から bob を名乗れてしまう。そこで、利用者を次の 2 か所だけで決める。ボールトの中では、どちらも `gekko16-<利用者名>` という同じ ID を使う。
 
 - **連携（画面の Lambda）:** 署名付きのセッションのクッキーで利用者を決め、認可を始め、GitHub から戻ったときに完了させる（`CompleteResourceTokenAuth`）。始めた人と完了させる人が違えば、AgentCore Identity が拒否する。
-- **取り出し（仲介の Lambda）:** IAM 認証の関数 URL で受け、呼び出し元のロールの ARN（`gekko16-exec-<利用者名>`）で利用者を決める。要求の本文は見ない。
+- **取り出し（仲介の Lambda）:** IAM 認証の関数 URL で受け、呼び出し元のロールの ARN（`gekko16-exec-<利用者名>`）で利用者を決める。要求の本文は見ない。自前の Lambda をこの形にそろえる方針と、ほかの呼び出し先の扱いは、[認証と認可の方式](auth.md) にある。
 
 作業環境の実行ロールに許すのは、仲介を呼ぶことだけである。AgentCore Identity の API と、GitHub App のシークレットは、ポリシーシミュレーターで拒否されることを確かめた（[実験の記録](findings.md)）。作業環境の中では、2 つの経路が仲介からトークンを受け取る。
 
@@ -334,13 +334,13 @@ AgentCore Runtime も、セッションごとに microVM で分かれる。gekko
   - 入口のログインに、組織の IdP（Identity Center など）をつなぐ方法
   - 入口に独自のドメインを使うか（DNS と証明書の公開が要る）
   - 開いたままのタブへの対策（MicroVM の最長の時間を短くするか、操作のない時間を MicroVM の中で測って止めるか）
-  - 管理者によるクッキーの偽造への対策（CloudFront で、Cognito の ID トークンの署名を直接確かめるなど）
+  - クッキーを、署名付きの自己完結型から、セッション ID 方式に切り替えるか。cookie には推測できない乱数だけを入れ、そのハッシュをキーに利用者と期限を CloudFront の KeyValueStore に置く。1 人だけの失効と、管理者によるクッキーの偽造への対策になる。KeyValueStore への書き込みが行き渡るまでの待ちが課題（推定）。ID トークンを cookie に入れる案は、ID トークンを下流に渡すことになるので採らない
   - EFS の watchdog なしで、8 時間に近い利用でマウントが続くか
   - 判定記録とデータイベントの保存期間と、読める人の範囲
   - Bedrock の呼び出しログの設定（アカウント単位で、CloudFormation の資源がない。カスタムリソースか手順書か）と、本文を残すか
   - Haiku 4.5 で足りない作業が多いときに、Sonnet を許すか
   - App を入れていないリポジトリで、ターミナルの git がトークンを付けずに試し直すか
-  - GitHub MCP を使うか。使うなら、AgentCore Gateway の 3LO（トークンが連携とは別になる見込み）と、Box のゲートウェイで同じトークンを付ける方法のどちらにするか
+  - GitHub MCP の経路。方針は [認証と認可の方式](auth.md#6-github-mcp-は中継の-lambda-で利用者を特定し同じボールトのトークンを使う) にあり、AgentCore Gateway を前に置けるかを試してから決める
   - PAT の方式で使っていた資源（Cognito の ID プール、専用の KMS の鍵、保存済みの PAT）を消す時期
   - 動作を確かめる検証の環境の仕組み（CodeBuild、ECS のタスク、GitHub Actions など）。誰が起動できるか、出口の制限、記録、AI からの呼び方、確認用の画面の守り方を決める
   - VS Code の画面が出てから使えるまでの 30 秒ほどを縮める方法（使わない Agent Host を止める、ビルドの時点で拡張の実行環境まで起動しておく、など）
