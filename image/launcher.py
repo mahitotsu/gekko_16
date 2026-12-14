@@ -6,13 +6,22 @@
   - run: runHookPayload の利用者名、ファイルシステム、アクセスポイントを受け取り、
     /etc/gekko16/session.json に書き、EFS を /workspace にマウントする。
   - resume: マウントが生きているかを確かめ、切れていればマウントし直す。
-- Docker のデーモン（dockerd）を root で起動し、落ちたら起動し直す。dev は docker グループで使う（実験 9）。
+- 最初に、nftables で dev（人）から IMDS（実行ロールの資格情報）に届かなくする（実験 14）。
+  dev（人）と、dev が起動するもの（Claude Code の本体、box run）は、資格情報を取れない。
+  届いてしまう状態なら、VS Code を起動しない（AI を Box の外で動かせる状態のまま、使わせない）。
+- 利用者 agent でしか動かせないコマンド（Box で Claude Code を動かす、GitHub のトークンを受け取る）を、
+  Unix ソケット /run/gekko16/agent.sock で dev から受け付ける（実験 14）。Lambda MicroVMs は PID 1 に NoNewPrivs を付けるので、
+  sudo（setuid）は動かない。root のランチャーが、決まったコマンドだけを agent で起動し、dev から受け取った標準入出力を渡す。
+- Docker は入れない。rootless の Docker は NoNewPrivs のために動かず（newuidmap が効かない）、root の dockerd を
+  docker グループで使わせると、dev が root になれるため（実験 14）。
 - 任意のコマンドを実行する口は開けない。payload の値は、正規表現で確かめたものだけを使う。
 """
 
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -31,11 +40,36 @@ AP_ID = re.compile(r"^fsap-[0-9a-f]{8,40}$")
 SUB = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 REGION = re.compile(r"^[a-z]{2}-[a-z]+-[0-9]$")
 
-DOCKERD_LOG = "/var/log/dockerd.log"
-# ブリッジや iptables が使えないカーネルのときの代替。Compose は network_mode: host が要る
-DOCKERD_FALLBACK = ["--iptables=false", "--ip6tables=false", "--bridge=none"]
+DEV_UID = 1000
+AGENT_UID = 1001
+AGENT_HOME = "/home/agent"
+AGENT_DIR = "/run/gekko16"
+AGENT_SOCKET = f"{AGENT_DIR}/agent.sock"
+# dev が agent で動かせるコマンド。名前 → (パス, 引数を渡すか, 作業のフォルダを /workspace の中に限るか)
+AGENT_COMMANDS = {
+    "box-claude": ("/opt/gekko16/libexec/box-claude", True, True),
+    "github-token": ("/opt/gekko16/libexec/gekko16-github-token", False, False),
+}
+MAX_REQUEST = 256 * 1024
+MAX_ARGS = 256
+SIGNALS = {"INT": 2, "TERM": 15, "HUP": 1, "WINCH": 28}
+TERM_VALUE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
-STATE = {"serve_web": None, "mount": "none", "session": None, "dockerd": None}
+IMDS = "169.254.169.254"
+# dev（人）と、dev が起動するもの（Claude Code の本体、box run）から、IMDS に届かなくする（実験 14）。
+# 止めるのは dev の番号だけにする。NoNewPrivs のため、dev は別の番号に変われない。
+# root と agent だけを通す形にすると、Lambda の基盤の中継（MicroVM の中で別の番号で動き、IMDS のアドレスで基盤と連絡する）
+# まで止まり、外からの通信が VS Code に届かなくなる（イメージ 18.0〜20.0）。
+# カーネルに iptables の owner の拡張も reject の部品もないので、nftables の meta skuid と drop を使う。IPv6 の IMDS には、もともと届かない。
+NFT_RULES = f"""table ip gekko16 {{
+  chain out {{
+    type filter hook output priority 0; policy accept;
+    ip daddr {IMDS} meta skuid {DEV_UID} counter drop
+  }}
+}}
+"""
+
+STATE = {"serve_web": None, "mount": "none", "session": None}
 LOCK = threading.Lock()
 
 
@@ -97,29 +131,30 @@ def keep_serve_web():
         time.sleep(2)
 
 
-def keep_dockerd():
-    """dockerd を起動し、落ちたら起動し直す。10 秒以内に落ちたら、代替の引数に切り替える。"""
-    fallback = False
-    while True:
-        cmd = ["/usr/bin/dockerd"] + (DOCKERD_FALLBACK if fallback else [])
-        log(f"starting dockerd fallback={fallback}")
-        started = time.time()
-        with open(DOCKERD_LOG, "ab") as out:
-            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
-            with LOCK:
-                STATE["dockerd"] = {"pid": p.pid, "fallback": fallback}
-            code = p.wait()
-        ran = time.time() - started
-        try:
-            with open(DOCKERD_LOG, "rb") as f:
-                f.seek(max(0, os.path.getsize(DOCKERD_LOG) - 1500))
-                tail = f.read().decode(errors="replace")
-        except OSError:
-            tail = ""
-        log(f"dockerd exited with {code} after {ran:.1f}s; tail: {tail}")
-        if ran < 10 and not fallback:
-            fallback = True
-        time.sleep(2)
+def block_imds():
+    """dev から IMDS に届かなくし、届かないことを確かめる。dev から届かなければ True。"""
+    p = subprocess.run(["nft", "-f", "-"], input=NFT_RULES, capture_output=True, text=True, timeout=30)
+    if p.returncode != 0:
+        log(f"imds: nft failed exit={p.returncode} {p.stderr[-500:]}")
+        return False
+    probe = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", "-X", "PUT",
+             f"http://{IMDS}/latest/api/token", "-H", "X-aws-ec2-metadata-token-ttl-seconds: 60"]
+    dev = subprocess.run(["/usr/sbin/runuser", "-u", "dev", "--"] + probe, capture_output=True, text=True, timeout=30).stdout
+    agent = subprocess.run(["/usr/sbin/runuser", "-u", "agent", "--"] + probe, capture_output=True, text=True, timeout=30).stdout
+    # agent の結果は記録だけにする（イメージを作る間は、IMDS の応答が実行のときと違いうる）
+    log(f"imds: dev={dev} agent={agent}")
+    return dev == "000"
+
+
+def log_privileges():
+    """ランチャーの権限の印を記録する（実験 14 の調べ）。
+    NoNewPrivs が 1 なら、ファイルの権限（setuid やファイルの capability）が効かず、sudo も newuidmap も動かない。"""
+    try:
+        with open("/proc/self/status") as f:
+            marks = [l.strip() for l in f if l.startswith(("NoNewPrivs", "CapBnd", "CapEff", "Seccomp"))]
+    except OSError as e:
+        marks = [str(e)]
+    log(f"privileges: {' '.join(marks)}")
 
 
 WATCHDOG = "/usr/bin/amazon-efs-mount-watchdog"
@@ -281,6 +316,111 @@ def on_run(body):
     threading.Thread(target=ensure_box_log_stream, args=(f"{user}/{sub}", region), daemon=True).start()
 
 
+def under_workspace(path):
+    real = os.path.realpath(path)
+    return real == WORKSPACE or real.startswith(WORKSPACE + "/")
+
+
+def agent_request(conn):
+    """1 件の依頼を読む。本文（JSON）と、dev の標準入出力の 3 つの fd を受け取る。"""
+    data, fds = b"", []
+    while not data.endswith(b"\n"):
+        msg, got, _flags, _addr = socket.recv_fds(conn, 65536, 3)
+        fds += got
+        if not msg:
+            break
+        data += msg
+        if len(data) > MAX_REQUEST:
+            raise ValueError("too large")
+    return json.loads(data), fds
+
+
+def run_agent(conn):
+    """dev の依頼で、決まったコマンドを agent として起動し、終わったら終了コードを返す。
+    dev が接続を切ったら（拡張が Claude Code を止めたなど）、起動したプロセスのグループを止める。"""
+    fds, child = [], None
+    try:
+        _pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        req, fds = agent_request(conn)
+        name = req.get("cmd")
+        if uid != DEV_UID or name not in AGENT_COMMANDS or len(fds) != 3:
+            raise ValueError(f"rejected uid={uid} cmd={name} fds={len(fds)}")
+        path, takes_args, needs_workspace = AGENT_COMMANDS[name]
+        args = req.get("args") or []
+        if not takes_args:
+            args = []
+        if not (isinstance(args, list) and len(args) <= MAX_ARGS and all(isinstance(a, str) and "\0" not in a for a in args)):
+            raise ValueError("bad args")
+        cwd = req.get("cwd") or ""
+        if needs_workspace:
+            if not (isinstance(cwd, str) and under_workspace(cwd)):
+                raise ValueError("cwd outside /workspace")
+            cwd = os.path.realpath(cwd)
+        else:
+            cwd = AGENT_HOME
+        env = {"HOME": AGENT_HOME, "USER": "agent", "LOGNAME": "agent", "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+        term = req.get("term")
+        if isinstance(term, str) and TERM_VALUE.match(term):
+            env["TERM"] = term
+        child = subprocess.Popen(
+            [path] + args, stdin=fds[0], stdout=fds[1], stderr=fds[2], cwd=cwd, env=env,
+            user=AGENT_UID, group=AGENT_UID, extra_groups=[DEV_UID], start_new_session=True, close_fds=True,
+        )
+        for fd in fds:
+            os.close(fd)
+        fds = []
+        log(f"agent: {name} pid={child.pid} args={len(args)}")
+        conn.settimeout(0.5)
+        while child.poll() is None:
+            try:
+                line = conn.recv(64)
+            except socket.timeout:
+                continue
+            if not line:
+                os.killpg(child.pid, 15)
+                try:
+                    child.wait(5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, 9)
+                break
+            for word in line.decode(errors="replace").split():
+                if word in SIGNALS:
+                    os.killpg(child.pid, SIGNALS[word])
+        code = child.wait()
+        log(f"agent: {name} pid={child.pid} exit={code}")
+        conn.sendall((json.dumps({"exit": code}) + "\n").encode())
+    except Exception as e:
+        log(f"agent: {type(e).__name__} {str(e)[:200]}")
+        try:
+            conn.sendall((json.dumps({"exit": 126, "error": "この依頼は受け付けない"}) + "\n").encode())
+        except OSError:
+            pass
+    finally:
+        for fd in fds:
+            os.close(fd)
+        conn.close()
+
+
+def serve_agent():
+    """dev から agent のコマンドを受け付ける Unix ソケット。ソケットは root:dev の 0660（dev のグループだけがつなげる）。
+    つないだ相手の uid も、SO_PEERCRED で確かめる。"""
+    os.makedirs(AGENT_DIR, exist_ok=True)
+    os.chmod(AGENT_DIR, 0o755)
+    try:
+        os.unlink(AGENT_SOCKET)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(AGENT_SOCKET)
+    os.chown(AGENT_SOCKET, 0, DEV_UID)
+    os.chmod(AGENT_SOCKET, 0o660)
+    srv.listen(16)
+    log(f"agent socket on {AGENT_SOCKET}")
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=run_agent, args=(conn,), daemon=True).start()
+
+
 class Hooks(BaseHTTPRequestHandler):
     def do_POST(self):
         name = self.path[len(HOOK_PREFIX):] if self.path.startswith(HOOK_PREFIX) else self.path
@@ -306,8 +446,13 @@ class Hooks(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     # Lambda が渡す PATH には /usr/sbin がない（runuser と mount の補助が見つからない）
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    threading.Thread(target=keep_serve_web, daemon=True).start()
-    threading.Thread(target=keep_dockerd, daemon=True).start()
+    if block_imds():
+        log_privileges()
+        threading.Thread(target=keep_serve_web, daemon=True).start()
+        threading.Thread(target=serve_agent, daemon=True).start()
+    else:
+        # dev が資格情報を取れる状態なので、VS Code も Docker も起動しない。ready のフックが失敗し、イメージは作られない
+        log("imds: dev can still reach IMDS; not starting serve-web")
     threading.Thread(target=keep_watchdog, daemon=True).start()
     log("hooks on 9000")
     ThreadingHTTPServer(("0.0.0.0", 9000), Hooks).serve_forever()

@@ -1,0 +1,57 @@
+#!/usr/bin/python3 -I
+"""dev の入口から、ランチャーに agent のコマンドを頼む（実験 14）。
+使い方: gekko16-agent <コマンド名> [引数...]。コマンド名は、ランチャーの AGENT_COMMANDS にあるものだけ。
+- 自分の標準入力、標準出力、標準エラーを、Unix ソケットでランチャーに渡す。ランチャーは、それを agent のプロセスにつなぐ。
+- Ctrl-C などのシグナルは、ランチャーに伝えて、agent のプロセスに送らせる。
+- agent のプロセスの終了コードで終わる。
+Lambda MicroVMs は PID 1 に NoNewPrivs を付けるので、sudo が使えない。そのため、この形にした。"""
+import json
+import os
+import signal
+import socket
+import sys
+
+SOCKET = "/run/gekko16/agent.sock"
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("gekko16-agent: コマンド名がない", file=sys.stderr)
+        return 2
+    req = {"cmd": sys.argv[1], "args": sys.argv[2:], "cwd": os.getcwd(), "term": os.environ.get("TERM", "")}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(SOCKET)
+    except OSError as e:
+        print(f"gekko16-agent: ランチャーにつながらない（{e.strerror}）", file=sys.stderr)
+        return 1
+    socket.send_fds(s, [(json.dumps(req) + "\n").encode()], [0, 1, 2])
+
+    def forward(signum, _frame):
+        name = {signal.SIGINT: "INT", signal.SIGTERM: "TERM", signal.SIGHUP: "HUP", signal.SIGWINCH: "WINCH"}[signum]
+        try:
+            s.sendall((name + "\n").encode())
+        except OSError:
+            pass
+        if signum in (signal.SIGTERM, signal.SIGHUP):
+            # 呼び出し元が止めたいときは、接続を切って、ランチャーに agent のプロセスを止めさせる
+            os._exit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGWINCH):
+        signal.signal(sig, forward)
+    data = b""
+    while not data.endswith(b"\n"):
+        try:
+            chunk = s.recv(4096)
+        except InterruptedError:
+            continue
+        if not chunk:
+            return 1
+        data += chunk
+    reply = json.loads(data)
+    if reply.get("error"):
+        print(f"gekko16-agent: {reply['error']}", file=sys.stderr)
+    return int(reply.get("exit", 1)) if reply.get("exit", 1) >= 0 else 128 - reply["exit"]
+
+
+sys.exit(main())

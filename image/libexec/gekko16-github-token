@@ -1,0 +1,57 @@
+#!/usr/bin/bash
+# GitHub のトークンを、トークンの仲介（Gekko16Edge の関数 URL）から受け取って標準出力に出す（実験 10）。
+# box-claude（Claude Code を Box で動かすラッパー）と、git の credential helper（git-credential-gekko16）が使う。
+# 利用者 agent で動く（実験 14）。dev の IMDS は塞いであるので、dev からは入口の /opt/gekko16/bin/gekko16-github-token（ランチャー経由）で呼ぶ。
+# - 仲介は、呼び出し元の実行ロールで利用者を決め、AgentCore Identity のトークンボールトから本人のトークンを返す。
+# - 資格情報は curl の設定として標準入力で渡す（コマンドラインに出さない）。トークンはディスクに書かない。
+# 終了コード: 0 = トークンを出した / 3 = GitHub と連携していない（連携の画面の URL を標準エラーに出す）/ 1 = そのほか
+set -euo pipefail
+
+SESSION=/etc/gekko16/session.json
+if [ ! -r "$SESSION" ]; then
+  echo "gekko16-github-token: $SESSION がない。MicroVM の起動が終わっていない" >&2
+  exit 1
+fi
+read -r USER_NAME REGION < <(python3 -I -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(s["user"], s["region"])
+' "$SESSION")
+if ! [[ "$USER_NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+  echo "gekko16-github-token: session.json の利用者名の形が正しくない" >&2
+  exit 1
+fi
+
+URL=$(aws ssm get-parameter --region "$REGION" --name /gekko16/edge/broker-url \
+  --query Parameter.Value --output text 2>/dev/null) || { echo "gekko16-github-token: 仲介の URL を読めない" >&2; exit 1; }
+if ! [[ "$URL" =~ ^https://[a-z0-9]+\.lambda-url\.$REGION\.on\.aws/$ ]]; then
+  echo "gekko16-github-token: 仲介の URL の形が正しくない" >&2
+  exit 1
+fi
+
+CREDS=$(aws configure export-credentials --format process) || exit 1
+RESP=$(python3 -I -c '
+import json, sys
+c = json.load(sys.stdin)
+print("user = \"%s:%s\"" % (c["AccessKeyId"], c["SecretAccessKey"]))
+print("header = \"x-amz-security-token: %s\"" % c["SessionToken"])
+' <<<"$CREDS" | curl -fsS --max-time 10 -K - --aws-sigv4 "aws:amz:$REGION:lambda" -X POST --data '' "$URL") \
+  || { echo "gekko16-github-token: 仲介を呼べない" >&2; exit 1; }
+unset CREDS
+
+exec python3 -I -c '
+import json, re, sys
+r = json.load(sys.stdin)
+t = r.get("token") or ""
+if r.get("linked") and re.fullmatch(r"[A-Za-z0-9_]{20,255}", t):
+    print(t)
+    sys.exit(0)
+url = r.get("connectUrl") or ""
+if not r.get("linked"):
+    if re.fullmatch(r"https://[a-z0-9.-]+/_gekko16/settings", url):
+        print("GitHub と連携していません。ブラウザで次のページを開き、「GitHub と連携する」を押してください: " + url, file=sys.stderr)
+    else:
+        print("GitHub と連携していません。gekko_16 のトップページの「GitHub と連携する」から連携してください。", file=sys.stderr)
+    sys.exit(3)
+sys.exit(1)
+' <<<"$RESP"

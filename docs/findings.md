@@ -7,7 +7,7 @@
 - **ブラウザだけで、2 人が別々の作業環境から、Box の中の Claude Code を使えた（実験 4・6）。** ターミナルでも拡張のチャット欄でも推論でき、ログインの画面は出なかった。CloudFront の関数が、署名付きのクッキーで利用者を決め、本人の MicroVM にだけ中継した。起動を待つ時間は 1 分ほどだった。
 - **鍵は Box の中に見えず、本人の分しか渡らなかった（実験 5・7・10・12・13）。** PAT のときは、Box の中に本物と違う値だけが見え、専用の KMS の鍵で管理者の復号も拒否された。GitHub App の 3LO に替えた後も、Box の中の Claude Code から push できた。作業環境の権限では、AgentCore Identity を直接は呼べなかった。推論は Bedrock の Haiku 4.5 に固定し、ほかのモデルは IAM が拒否した。 実行ロールを全員で共有しても、仲介は AWS が付けるセッション名の MicroVM の ID で本人を見分け、偽の呼び出し元を拒否した。
 - **起動とトークンの発行は CloudTrail のデータイベントに、Box の判定記録は利用者ごとの CloudWatch Logs に残せた（実験 4・5）。** 起動の記録は、既定の管理イベントには残らない。Claude Code 自身のファイル操作は、判定の対象にならない。DNS Firewall のログでは、利用者を見分けられない（送信元が、コネクタの ENI の IP になる）。
-- **人は作業環境の中で Docker Compose を使えたが、AI はサーバーもコンテナも使えなかった（実験 8・9）。** AI は 127.0.0.1 に届かず、`docker` もポリシーで拒否された。人が動かしたサーバーやコンテナは、手元のブラウザでは見られなかった。
+- **AI は、囲いの外では推論できない（実験 14）。** 人（dev）から実行ロールの資格情報に届かなくし、Box は別の利用者で動かした。人が Claude Code の本体や自分の Box を起動しても、資格情報がなく止まった。dev が root になれる Docker は外した。AI は、囲いの中でもサーバーを立てられない（実験 8）。
 
 ## 実験 1・2（2026-12-10）
 ### 条件
@@ -451,3 +451,50 @@ R-2（動いている作業環境で VS Code を開き直す）と R-3（一時�
 2. `node edge/admin-user.mjs add <名前> <メール>` で招待し、招待メールから初回のログイン、初期化、起動まで進める。
 3. ワーカーの記録（`/gekko16/edge/worker` の `setup` と `run`）、仲介の記録（`/gekko16/edge/broker` の `broker-caller`（EFS）と `broker`（GitHub））、ランチャーの記録（`/gekko16/microvm` の `mount` と `box log stream`）を確かめる。
 4. T-4 は、仲介の Lambda を `lambda invoke` で直接呼び、`requestContext.authorizer.iam.userArn` に偽の ARN を入れる。
+
+## 実験 14（2026-12-14〜15）
+推論に使える資格情報を門番だけが持つ形にし、AI を囲いの外で動かせなくした。それまでは、人のプロセスと門番が同じ OS の利用者 dev で動き、人も IMDS から実行ロールの資格情報を取れた。そのため、人がターミナルで Claude Code の本体を直接起動すると、AI は Box の外で Bedrock を呼んで動けた。
+
+### 条件
+- **OS の利用者:** 人は dev（uid 1000）、Box は agent（uid 1001、dev のグループにも入る）で動かす（[Dockerfile](../image/Dockerfile)）。
+- **IMDS の規則:** ランチャー（root）が、起動のたびに nftables の規則を入れ、dev から 169.254.169.254 への送信を捨てる。続けて、dev から届かないことを curl で確かめ、届けば VS Code を起動しない（[launcher.py](../image/launcher.py)）。
+- **agent で動かす口:** ランチャーが Unix ソケット `/run/gekko16/agent.sock`（root:dev、0660）で依頼を受ける。agent も dev のグループにいるので、つないだ相手の uid を SO_PEERCRED で確かめ、dev に限る。受ける依頼は 2 つだけである。
+  - `box-claude`: Box で Claude Code を動かす。作業のフォルダが /workspace の中のときだけ受ける。
+  - `github-token`: 仲介から GitHub のトークンを受け取る。
+
+  dev の入口（`/opt/gekko16/bin/` の `box-claude`、`gekko16-github-token`）は、標準入出力の fd をソケットで渡し、終了コードを受け取る（[gekko16-agent](../image/bin/gekko16-agent)）。本体は `/opt/gekko16/libexec/` に置き、agent で動く。
+- **Docker:** 外した。dev は `docker` グループに入らない。
+- **Box の git:** プロファイルの `[tool.git.env]` で、safe.directory を渡す（[profile.toml](../image/box/profile.toml)）。
+- **イメージ:** 18.0〜23.0。試験は 23.0 で行った（S-8 のほかは 22.0）。
+
+### 結果
+| # | 検査 | 結果 |
+|---|---|---|
+| S-1 | dev から IMDS | 合格。000（届かない）。agent からは 200 |
+| S-2 | dev がターミナルで Claude Code の本体を直接実行する | 合格。`Could not load AWS credentials` で止まった。AWS CLI も `NoCredentials` |
+| S-3 | dev が自分で書いたプロファイルで `box run` を使う | 合格。Box の門番が資格情報を取れず（IMDS への接続が 1 秒で時間切れ）、起動の前に止まった |
+| S-4 | agent で動かす口 | 合格。ソケットは dev のグループにだけ開いている。sudo はない。許していないコマンド（`/usr/bin/id`）は 126 で拒否された |
+| S-5 | Docker | 合格。`docker` も `docker` グループもない |
+| S-6 | Box の Claude Code | 合格。ターミナルの `box-claude` と、拡張のチャット欄が応答した |
+| S-7 | 人の git | 合格。ターミナルの fetch が通った |
+| S-8 | AI の git | 合格。Box の中の Claude Code が、commit と push を 1 回で通した |
+| S-9 | dev から agent のプロセスを覗く | 合格。`/proc/<pid>/environ` は Permission denied、ptrace は拒否された |
+
+### 途中で直したこと
+- **sudo と rootless の Docker が動かなかった。** Lambda MicroVMs は、MicroVM の最初のプロセスに NoNewPrivs を付ける（ランチャーの `/proc/self/status` で 1）。子のプロセスにも引き継がれるので、setuid とファイルの権限（capability）が効かない。sudo は動かず、rootless の Docker は newuidmap が uid を割り当てられずに起動を繰り返した（イメージ 18.0、19.0）。sudo を、ランチャーの Unix ソケットに替えた。Docker は外した。
+- **iptables の owner の照合が使えなかった。** カーネルに xt_owner がなく、`-m owner` が失敗した。reject の部品（nft_reject）もない。nftables の `meta skuid` と drop を使った。
+- **規則を「root と agent だけを通す」形にすると、VS Code に届かなかった（イメージ 18.0〜20.0）。** MicroVM の中には Lambda の中継（uid 991）があり、外からの要求を 127.0.0.1:8000 へ渡す。この中継は、169.254.169.254 の 80 番とつなぎっぱなしの接続を持つ。規則がこの接続を捨てたので、入口は 502 を返し続けた。数えるだけの規則にした 21.0 で、中継から 8000 番への接続が現れ、VS Code が開いた。規則を「dev の通信だけを捨てる」形に直した（22.0）。
+- **Box の中の git が「持ち主が違う」で止まった（22.0）。** @box/git は、`GIT_CONFIG_NOSYSTEM=1` でシステムの git の設定を読まない。そのため、イメージの `/etc/gitconfig` に入れた safe.directory が効かなかった。作業のファイルの持ち主は dev（EFS のアクセスポイントが 1000 に固定する）で、Box を動かすのは agent である。プロファイルで、git の環境変数として safe.directory を渡した（23.0）。
+
+### ほかに分かったこと
+- **`docker` グループの利用者は root になれた。** dev が特権のコンテナで、ホストの `/` を chroot し、PID 1 の名前空間に入れた（実験の前の確認、イメージ 17.0）。
+- **起動してから VS Code が開くまで、約 1 分かかる。** 中継から 8000 番への接続は、起動の 30〜60 秒後に現れた。IMDS の規則がない 21.0 でも同じだった。
+- **dev の umask は 002 である。** dev のグループに agent がいるので、Box は、dev が作ったグループ書き込みのプロファイルを拒んだ。
+- **Box の中のシェル（strands-shell）は、`$(cat <<'EOF' … EOF)` を解釈しない。** Claude Code は、commit のメッセージの書き方を変えて回り込んだ。
+- **残る道:** IP を直接指定して、外のサーバーを経由して Anthropic の API に届く道は、DNS Firewall の範囲の外として残る（設計書の非目標）。
+
+### 再現の手順
+1. `cd infra && npx cdk deploy Gekko16Workspace -c githubClientId=<Client ID>` でデプロイする。
+2. ランチャーの記録（`/gekko16/microvm`）で、イメージを作るときの `imds: dev=000 agent=200` を確かめる。
+3. 作業環境のターミナル（dev）で、S-1〜S-7 と S-9 を実行する。S-3 は、プロファイルを umask 077 で写し、GitHub と MCP の節を消してから `box run` に渡す。
+4. 拡張のチャット欄で、S-6 と S-8 を確かめる。

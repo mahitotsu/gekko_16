@@ -33,3 +33,23 @@ when { context.input has ip4 && context.input.ip4 like "169.254.*" };
 @id("link_local_hosts")
 forbid (principal, action == Box::Action::"net:connect", resource)
 when { context.input.host like "169.254.*" };
+
+// GitHub MCP（実験 11）。宛先は api.githubcopilot.com だが、Box のゲートウェイは backend（Gateway か中継の Lambda）へ送る。
+// ツールは読み取りだけを許す。中継の Lambda も同じ許可リストで判定する（こちらは手前の 2 段目）
+@id("github_mcp_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "api.githubcopilot.com" && context.input.port == 443 };
+
+@id("github_mcp_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.githubcopilot.com" };
+
+@id("github_mcp_calls")
+permit (principal, action == Box::Action::"mcp:call", resource)
+when {
+  context.input.server == "github" &&
+  (context.input.method != "tools/call" ||
+   (context.input has tool &&
+    ["get_me", "get_file_contents", "search_repositories", "search_code",
+     "list_commits", "get_commit", "list_branches", "list_tags"].contains(context.input.tool)))
+};

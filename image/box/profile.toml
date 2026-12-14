@@ -20,6 +20,14 @@ claude.import-hooks = "false"
 claude.import-memory = "false"
 agent.skip-permissions = "false"
 
+# Box の中の git（@box/git）は、システムの設定（/etc/gitconfig）を読まない。作業のファイルの持ち主（dev、1000）と、
+# Box を動かす利用者（agent、1001）が違うので、ここで safe.directory を渡す（実験 14）。
+# @box/git の 2 つの設定（ssh の URL を https に替える）は残し、3 つ目として足す。Box の中から見えるのはプロジェクトだけ
+[tool.git.env]
+GIT_CONFIG_COUNT = "3"
+GIT_CONFIG_KEY_2 = "safe.directory"
+GIT_CONFIG_VALUE_2 = "*"
+
 # 判定記録を CloudWatch Logs にも送る。資格情報は MicroVM の実行ロール（既定の連鎖、Box の外で署名）。
 # log_stream の @STREAM@ は、ラッパーが写すときに <利用者名>/<Cognito の sub> へ置き換える。
 # sub を入れるのは、同じ名前で登録し直した人の記録を、前の人の記録と混ぜないため（ストリームはランチャーが作る）
@@ -31,14 +39,30 @@ log_stream = "@STREAM@"
 secret.ref = "aws://"
 
 # BEGIN github
-# git の push と pull。本物の PAT は Box のゲートウェイだけが持ち、github.com への要求に basic 認証で付ける。
-# PAT が Parameter Store にないとき、ラッパーはこの節を消す
+# git の push と pull。本物のトークンは Box のゲートウェイだけが持ち、github.com への要求に basic 認証で付ける。
+# トークンは、ラッパーが仲介（Gekko16Edge の関数 URL）から受け取る。GitHub と連携していないとき、ラッパーはこの節を消す
 [egress.github]
 destinations = ["github.com"]
 secret.ref = "env://GIT_GITHUB"
 secret.placement = "basic_auth"
 secret.inject = "always"
 # END github
+
+# BEGIN mcp
+# GitHub MCP（実験 11）。Claude Code は https://api.githubcopilot.com/mcp/ につなぐが、Box のゲートウェイは、
+# 要求を backend（AgentCore Gateway か、中継の Lambda の関数 URL）へ送り、MicroVM の実行ロールで SigV4 の署名を付ける。
+# 中継の Lambda が、本人のトークンを付けて GitHub MCP に送る。Box の中にも、Box の外のこの設定にも、GitHub のトークンはない。
+# @MCP_BACKEND@ と @MCP_SERVICE@ は、ラッパーが SSM の /gekko16/edge/mcp-url から決める。連携していないか、URL がないときは、この節を消す
+[mcp.github]
+type = "http"
+destinations = ["api.githubcopilot.com"]
+
+[[mcp.github.backends]]
+url = "@MCP_BACKEND@"
+auth.ref = "aws://"
+auth.aws.service = "@MCP_SERVICE@"
+auth.aws.region = "ap-northeast-1"
+# END mcp
 
 [profile]
 name = "gekko16"

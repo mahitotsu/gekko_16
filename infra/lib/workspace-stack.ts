@@ -4,7 +4,6 @@ import {
   Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags,
   aws_cloudtrail as cloudtrail,
   aws_ec2 as ec2,
-  aws_ecr as ecr,
   aws_efs as efs,
   aws_iam as iam,
   aws_kms as kms,
@@ -24,6 +23,9 @@ export type WorkspaceStackProps = StackProps;
 export const WORKSPACE_CONFIG_PARAMETER = '/gekko16/workspace/config';
 // トークンの仲介の URL。入口のスタックが書き、作業環境のスクリプトが読む
 export const BROKER_URL_PARAMETER = '/gekko16/edge/broker-url';
+// GitHub MCP の中継の関数 URL（Edge が書く）と、Box の backend に使う URL（実験 11。A なら Gateway、B なら中継）
+export const MCP_RELAY_URL_PARAMETER = '/gekko16/edge/mcp-relay-url';
+export const MCP_URL_PARAMETER = '/gekko16/edge/mcp-url';
 
 const BASE_IMAGE_ARN = 'arn:aws:lambda:ap-northeast-1:aws:microvm-image:al2023-1';
 const BASE_IMAGE_VERSION = '4';
@@ -120,24 +122,6 @@ export class WorkspaceStack extends Stack {
       resources: [microvmLogs.logGroupArn, `${microvmLogs.logGroupArn}:*`],
     });
 
-    // ---- コンテナのイメージは、ECR のプルスルーキャッシュ（上流は ECR Public）から取る（実験 9）。
-    //      ECR は *.amazonaws.com にあるので、DNS Firewall に宛先を足さずに済む
-    const ecrPublicPrefix = 'ecr-public';
-    new ecr.CfnPullThroughCacheRule(this, 'EcrPublicCache', {
-      ecrRepositoryPrefix: ecrPublicPrefix, upstreamRegistry: 'ecr-public', upstreamRegistryUrl: 'public.ecr.aws',
-    });
-    const ecrPullStatements = [
-      new iam.PolicyStatement({ actions: ['ecr:GetAuthorizationToken'], resources: ['*'] }),
-      new iam.PolicyStatement({
-        actions: [
-          'ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability',
-          // プルスルーキャッシュの初回の取得で、リポジトリを作って上流から取り込む
-          'ecr:BatchImportUpstreamImage', 'ecr:CreateRepository',
-        ],
-        resources: [`arn:${Aws.PARTITION}:ecr:${Aws.REGION}:${Aws.ACCOUNT_ID}:repository/${ecrPublicPrefix}/*`],
-      }),
-    ];
-
     // 推論（Claude Code が Bedrock を呼ぶ）。Box の外のゲートウェイが実行ロールで署名する。
     // 推論プロファイルは Haiku だけ。基盤モデルは、このプロファイルを通した呼び出しにだけ許す
     const profileArn = `arn:${Aws.PARTITION}:bedrock:${Aws.REGION}:${Aws.ACCOUNT_ID}:inference-profile/${BEDROCK_PROFILE}`;
@@ -159,7 +143,6 @@ export class WorkspaceStack extends Stack {
       description: 'gekko16 MicroVM execution role shared by all users',
     });
     execRole.addToPolicy(logsStatement);
-    ecrPullStatements.forEach((s) => execRole.addToPolicy(s));
     bedrockStatements.forEach((s) => execRole.addToPolicy(s));
     // Box の判定記録。ストリームは <利用者>/<sub> で、作業環境のランチャーが作る。IAM では本人のストリームに絞れない（共有ロールの弱点）
     execRole.addToPolicy(new iam.PolicyStatement({
@@ -168,7 +151,8 @@ export class WorkspaceStack extends Stack {
     }));
     execRole.addToPolicy(new iam.PolicyStatement({
       actions: ['ssm:GetParameter'],
-      resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${BROKER_URL_PARAMETER}`],
+      resources: [BROKER_URL_PARAMETER, MCP_URL_PARAMETER].map(
+        (name) => `arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${name}`),
     }));
 
     // ---- 利用者の秘密の鍵。1 つの鍵で、利用者ごとの分け方は鍵のポリシーの条件で決める。

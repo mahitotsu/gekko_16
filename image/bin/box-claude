@@ -1,98 +1,12 @@
 #!/usr/bin/bash
-# Claude Code を Box の中で動かすラッパー。
-# - VS Code の拡張は claudeCode.claudeProcessWrapper として、1 つ目の引数に自分の本体のパスを渡してくる。
-#   それは捨て、Box のプロファイルが指す本体（拡張と同じ版）を使う。
-# - ターミナルからは、`box-claude -p "こんにちは"` のように Claude Code の引数だけを渡して使う。
-# - プロファイルは、root が持つ原本の写しを使う（下の install）。
-# - 推論は Bedrock。Box の外のゲートウェイが実行ロールで署名するので、Claude の鍵は要らない。
-#   モデルは Haiku 4.5 に固定する（/model でどれを選んでも Haiku。IAM も Haiku だけを許す）。
-# - GitHub のトークンは、実行のたびに、トークンの仲介（Lambda の関数 URL）から受け取り（gekko16-github-token）、box run の環境にだけ渡す。
-#   仲介は、呼び出し元のロールで利用者を決め、AgentCore Identity のトークンボールトから本人のトークンを返す（実験 10）。
-#   ディスクにもコマンドラインにも書かない。Box の中のエージェントには、偽の値だけが見える。
-# - GitHub と連携していなければ、プロファイルから github の経路を消して動き、Claude Code に連携の画面の URL を案内させる。
+# Claude Code を Box の中で動かす入口。dev で動き、本体（/opt/gekko16/libexec/box-claude）を利用者 agent で動かす（実験 14）。
+# - Box の門番は、実行ロールの資格情報で Bedrock に署名する。資格情報（IMDS）に届くのは root と agent だけなので、Box は agent で動かす。
+#   dev が Claude Code の本体や box run を自分で起動しても、資格情報がないので推論できない。
+# - agent で動かすのは、ランチャー（root）。gekko16-agent が、Unix ソケットで頼み、標準入出力を渡す（sudo は NoNewPrivs で動かない）。
+# - VS Code の拡張は claudeCode.claudeProcessWrapper として、1 つ目の引数に自分の本体のパスを渡してくる。ここで捨てる
+#   （agent からは、dev のホームにある本体のパスを確かめられないため）。
 set -euo pipefail
-
 if [ $# -ge 1 ] && [[ "$1" == */claude ]] && [ -x "$1" ]; then
   shift
 fi
-
-SESSION=/etc/gekko16/session.json
-if [ ! -r "$SESSION" ]; then
-  echo "box-claude: $SESSION がない。MicroVM の起動（run のフック）が終わっていない" >&2
-  exit 1
-fi
-
-read -r USER_NAME USER_SUB REGION < <(python3 -I -c '
-import json, sys
-s = json.load(open(sys.argv[1]))
-print(s["user"], s.get("sub", ""), s["region"])
-' "$SESSION")
-# ランチャーが形を確かめた値だが、sed に渡す前にもう一度確かめる
-if ! [[ "$USER_NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
-  echo "box-claude: session.json の利用者名の形が正しくない" >&2
-  exit 1
-fi
-if ! [[ "$USER_SUB" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-  echo "box-claude: session.json の sub の形が正しくない" >&2
-  exit 1
-fi
-
-# モデル。@box/claude が、この 4 つを Box の中へ渡す（claude.import-env）
-MODEL=jp.anthropic.claude-haiku-4-5-20251001-v1:0
-export ANTHROPIC_MODEL="$MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL" \
-  ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
-unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY
-
-# GitHub のトークン（gekko16-github-token が仲介から受け取る）。連携していなければ、Claude Code に案内を頼む（②）
-KEEP_GITHUB=0
-EXTRA_ARGS=()
-NOTE=$(mktemp)
-if TOKEN=$(/opt/gekko16/bin/gekko16-github-token 2>"$NOTE"); then
-  export GIT_GITHUB="x-access-token:$TOKEN"
-  KEEP_GITHUB=1
-else
-  rc=$?
-  cat "$NOTE" >&2
-  if [ "$rc" = 3 ]; then
-    EXTRA_ARGS=(--append-system-prompt "この作業環境は、まだ GitHub と連携していません。そのため github.com には届きません。GitHub の操作（clone、fetch、push、pull request など）が必要になったら、試す前に利用者へ次のように伝えてください。「$(head -c 400 "$NOTE" | tr -d '\n') 連携した後、Claude Code の新しい会話を始めると使えます。」")
-  fi
-  echo "box-claude: GitHub への経路なしで動く" >&2
-fi
-rm -f "$NOTE"
-unset TOKEN
-export PATH=/usr/local/bin:/usr/bin:/bin
-# Box は、自分以外のユーザーが持つプロファイルを読まない。root が持つ原本を、実行のたびに利用者のフォルダへ写す。
-# 毎回上書きするので、写しを書き換えても次の実行で原本に戻る
-PROFILE_DIR="$HOME/.config/gekko16/box"
-install -d -m 0700 "$PROFILE_DIR"
-install -m 0600 /opt/gekko16/box/policy.dw "$PROFILE_DIR/"
-SED_ARGS=(-e "s#@STREAM@#$USER_NAME/$USER_SUB#g")
-if [ "$KEEP_GITHUB" = 0 ]; then
-  SED_ARGS+=(-e '/^# BEGIN github$/,/^# END github$/d')
-fi
-( umask 077; sed "${SED_ARGS[@]}" /opt/gekko16/box/profile.toml > "$PROFILE_DIR/profile.toml" )
-
-# Claude Code の確認（このフォルダを信頼するか、初回の案内）を、作業ディレクトリ（/workspace とその下）では出さない。
-# Box は実行のたびに、~/.claude.json にある「案内の完了」と「プロジェクトの信頼」を、Box の中の設定へ写す
-# （@box/claude の claude.import-app-state。Box の中にまだない値だけを足す）。プロジェクトは git のルートか、今のフォルダ
-PROJECT=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || pwd -P)
-python3 -I - "$HOME/.claude.json" /workspace "$PROJECT" <<'PY'
-import json, os, sys
-path, roots = sys.argv[1], sys.argv[2:]
-try:
-    with open(path) as f:
-        doc = json.load(f)
-except (FileNotFoundError, ValueError):
-    doc = {}
-doc["hasCompletedOnboarding"] = True
-projects = doc.setdefault("projects", {})
-for root in roots:
-    if root == "/workspace" or root.startswith("/workspace/"):
-        projects.setdefault(root, {})["hasTrustDialogAccepted"] = True
-tmp = path + ".tmp"
-with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-    json.dump(doc, f)
-os.replace(tmp, path)
-PY
-
-exec /opt/box-cli/box run "$PROFILE_DIR/profile.toml" --no-banner -- "${EXTRA_ARGS[@]}" "$@"
+exec /opt/gekko16/bin/gekko16-agent box-claude "$@"

@@ -12,16 +12,10 @@ RUN dnf install -y python3 tar gzip util-linux shadow-utils findutils procps-ng 
 
 COPY versions.env /opt/gekko16/versions.env
 
-# Docker Engine と Compose（実験 9）。人が作業環境の端末で使う。デーモンはランチャーが root で起動する。
-# イメージの取得は、ECR の資格情報の補助（ecr-login）で、実行ロールの資格情報を使う
-RUN dnf install -y docker amazon-ecr-credential-helper iptables-nft \
-    && dnf clean all \
-    && . /opt/gekko16/versions.env \
-    && mkdir -p /usr/libexec/docker/cli-plugins \
-    && curl -fsSL --retry 3 -o /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_COMPOSE_URL" \
-    && echo "$DOCKER_COMPOSE_SHA256  /usr/libexec/docker/cli-plugins/docker-compose" | sha256sum -c - \
-    && chmod 0755 /usr/libexec/docker/cli-plugins/docker-compose \
-    && docker --version && docker compose version
+# nftables: ランチャーが、dev（人）から IMDS（実行ロールの資格情報）への通信を捨てる（実験 14）。
+# Docker は入れない。Lambda MicroVMs は PID 1 に NoNewPrivs を付けるので、rootless の Docker（newuidmap）も sudo も動かない。
+# root の dockerd を docker グループで使わせると、dev が root になれる（実験 9 で入れ、実験 14 で外した）
+RUN dnf install -y nftables && dnf clean all && nft --version
 
 # Box CLI（box、Box Core の 2 つの補助、resources）
 RUN . /opt/gekko16/versions.env \
@@ -50,15 +44,24 @@ RUN . /opt/gekko16/versions.env \
     && python3 -I /opt/gekko16/build/extract-claude.py /opt/gekko16/vsix/claude-code.vsix /opt/gekko16/claude/claude "$CLAUDE_CODE_VERSION" \
     && /opt/gekko16/claude/claude --version
 
-# 利用者。EFS のアクセスポイントの uid と gid に合わせる。HOME はローカルに置く（EFS に置かない）
+# 利用者（実験 14）。
+# - dev: 人。EFS のアクセスポイントの uid と gid に合わせる。HOME はローカルに置く（EFS に置かない）。
+#   IMDS には届かない（ランチャーの nftables）。
+# - agent: Box（門番と囲い）と、資格情報の要る補助を動かす。IMDS に届く。ランチャーが、dev の依頼で起動する。dev のグループに入れる
+#   （EFS をマウントできなかったときのローカルの /workspace に書くため。EFS ではアクセスポイントが uid を 1000 に固定する）
+# - git: 作業のファイルの持ち主（1000）と agent が違うので、Box の中の git のために /workspace の下を安全と扱う
 RUN useradd -m -u 1000 dev \
-    && usermod -aG docker dev \
-    && mkdir -p /workspace /etc/gekko16 /home/dev/.docker \
-    && echo '{"credsStore": "ecr-login"}' > /home/dev/.docker/config.json \
-    && chown -R dev:dev /workspace /home/dev/.docker
+    && useradd -m -u 1001 -G dev agent \
+    && chmod 0700 /home/agent \
+    && mkdir -p /workspace /etc/gekko16 \
+    && chown -R dev:dev /workspace \
+    && chmod 2775 /workspace \
+    && git config --system --add safe.directory '/workspace/*' \
+    && git config --system --add safe.directory /workspace
 
 COPY box/ /opt/gekko16/box/
-COPY bin/box-claude bin/gekko16-github-token bin/git-credential-gekko16 bin/gekko16-efs-credentials /opt/gekko16/bin/
+COPY bin/box-claude bin/gekko16-github-token bin/gekko16-agent bin/git-credential-gekko16 bin/gekko16-efs-credentials /opt/gekko16/bin/
+COPY libexec/box-claude libexec/gekko16-github-token /opt/gekko16/libexec/
 COPY launcher.py /opt/gekko16/launcher.py
 COPY build/prefetch-vscode.sh /opt/gekko16/build/prefetch-vscode.sh
 COPY vscode/machine-settings.json /opt/gekko16/vscode/machine-settings.json
@@ -66,8 +69,7 @@ COPY vscode/theme /opt/gekko16/vscode/theme
 COPY build/pack-vsix.py /opt/gekko16/build/pack-vsix.py
 # ターミナルの git が github.com の認証を求めたら、仲介からトークンを受け取る（実験 10）。ほかのホストには使わない
 # EFS のマウントは、実行ロールではなく、仲介が返すマウント用の資格情報で行う（実験 12）。efs-utils がプロファイルを読む
-RUN chmod 0755 /opt/gekko16/bin/box-claude /opt/gekko16/bin/gekko16-github-token /opt/gekko16/bin/git-credential-gekko16 \
-        /opt/gekko16/bin/gekko16-efs-credentials /opt/gekko16/build/prefetch-vscode.sh \
+RUN chmod 0755 /opt/gekko16/bin/* /opt/gekko16/libexec/* /opt/gekko16/build/prefetch-vscode.sh \
     && chmod -R go-w /opt/gekko16 \
     && install -d -m 0700 /root/.aws \
     && printf '[profile gekko16-efs]\ncredential_process = /opt/gekko16/bin/gekko16-efs-credentials\n' > /root/.aws/config \

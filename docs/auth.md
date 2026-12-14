@@ -10,7 +10,7 @@
 - **GitHub MCP は、この規則で作る:** 中継の Lambda を新しく作り、git の仲介 Lambda と同じ方法で利用者を特定し、同じボールトのトークンを使う。AgentCore Gateway を前に置けるかは、試してから決める（[6 節](#6-github-mcp-は中継の-lambda-で利用者を特定し同じボールトのトークンを使う)）。
 
 ## 1. 作業環境の身元の起点は、実行ロールの 1 つだけ
-gekko_16 の身元は、人がブラウザで使うものと、作業環境が使うものに分かれる。両者は、資格情報としてはつながっていない。作業環境は、ログインした人の身元（Cognito のトークン）を持たない。持つのは、全員で共有する実行ロールと、実行ロールで取り出した GitHub のトークンである。
+gekko_16 の身元は、人がブラウザで使うものと、作業環境が使うものに分かれる。両者は、資格情報としてはつながっていない。作業環境は、ログインした人の身元（Cognito のトークン）を持たない。持つのは、全員で共有する実行ロールと、実行ロールで取り出した GitHub のトークンである。作業環境の中で、人と AI のどちらに何が見えるかは、[設計書 3 節](design.md#microvm-の中で人の領分と-ai-の囲いを分ける)にまとめてある。
 
 ![身元と資格情報の地図。人はブラウザで Cognito にログインし、画面の Lambda が自前のクッキーに換える。作業環境は実行ロールと、それで取り出した GitHub のトークンを Box の外に持ち、Box の中には資格情報がない](figures/auth-identities.svg)
 
@@ -19,8 +19,8 @@ gekko_16 の身元は、人がブラウザで使うものと、作業環境が�
 | ブラウザ | 画面の Lambda が署名したセッションのクッキー | 8 時間 | [edge/app/web.mjs](../edge/app/web.mjs)、[edge/app/lib.mjs](../edge/app/lib.mjs) |
 | CloudFront（KeyValueStore） | MicroVM への中継に付ける入口のトークン | 60 分。45 分ごとに更新する | [edge/app/worker.mjs](../edge/app/worker.mjs) |
 | 画面の Lambda | Cognito の ID トークン（ログインの直後に検証し、利用者名、sub、所属グループを取り出して捨てる） | 1 時間 | [edge/app/web.mjs](../edge/app/web.mjs) の `callback` |
-| MicroVM（Box の外） | 実行ロール `gekko16-exec` の一時的な資格情報。セッション名に MicroVM の ID の先頭 40 文字が入る | Lambda MicroVMs が自動で更新する | [infra/lib/workspace-stack.ts](../infra/lib/workspace-stack.ts)、`RunMicrovm` の `executionRoleArn` |
-| MicroVM（Box の外） | GitHub のトークン。Claude Code の起動のたびに仲介の Lambda から受け取り、ラッパーの環境変数に置く。ターミナルの git には、credential helper が毎回受け取って渡す。ディスクには書かない | 8 時間 | [image/bin/box-claude](../image/bin/box-claude)、[image/bin/git-credential-gekko16](../image/bin/git-credential-gekko16) |
+| MicroVM（Box の外） | 実行ロール `gekko16-exec` の一時的な資格情報。セッション名に MicroVM の ID の先頭 40 文字が入る。Box を動かす agent が IMDS から取る。規則が dev の通信だけを捨てるので、人（dev）からは届かない | Lambda MicroVMs が自動で更新する | [infra/lib/workspace-stack.ts](../infra/lib/workspace-stack.ts)、`RunMicrovm` の `executionRoleArn` |
+| MicroVM（Box の外） | GitHub のトークン。Claude Code の起動のたびに仲介の Lambda から受け取り、ラッパー（agent で動く）の環境変数に置く。ターミナルの git には、credential helper が毎回ランチャーの口に頼み、agent が受け取って渡す。ディスクには書かない | 8 時間 | [image/libexec/box-claude](../image/libexec/box-claude)、[image/bin/git-credential-gekko16](../image/bin/git-credential-gekko16) |
 | Box の中（Claude Code） | なし。Box のゲートウェイが、外への要求に資格情報を付ける | なし | [image/box/profile.toml](../image/box/profile.toml) |
 
 次の 2 つは、作業環境に届かない。

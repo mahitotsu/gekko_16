@@ -289,6 +289,34 @@ export async function findMicrovm(key) {
   return item && item.expiresAt * 1000 > Date.now() ? item : null;
 }
 
+// ---- 自前の Lambda（仲介、MCP の中継）を呼んだ作業環境の利用者を決める（実験 13）。
+// 関数 URL（IAM 認証）が署名を確かめ、呼び出し元の ARN を requestContext に入れて渡す。要求の本文やヘッダーは見ない。
+// 実行ロールは全員で共有する。セッション名は AWS（lambda.amazonaws.com）が Lambda-microvmsExecutor-<MicroVM の ID の先頭 40 文字>
+// と付け、MicroVM の中からは変えられない。その 40 文字で MicroVM の表（ワーカーだけが書く）を引く。
+const CALLER = new RegExp(
+  `^arn:aws:sts::(\\d{12}):assumed-role/gekko16-exec/Lambda-microvmsExecutor-([A-Za-z0-9-]{1,${MICROVM_KEY_LENGTH}})$`,
+);
+
+// 呼び出し元の ARN の形だけを記録に残すために、アカウントと MicroVM の ID を伏せる
+export function arnShape(arn) {
+  return String(arn).slice(0, 200).replace(/\d{12}/g, '<account>').replace(/microvmsExecutor-[A-Za-z0-9-]+/, 'microvmsExecutor-<id>');
+}
+
+// 起動の直後は、ワーカーが記録を書く前にランチャーが呼ぶことがある。1 秒おきに 5 回まで読み直す。
+// 返すのは { record, key, retries }。拒否するときは { denied: 'caller' | 'no-record', ... }
+export async function callerOf(event) {
+  const arn = String(event.requestContext?.authorizer?.iam?.userArn ?? '');
+  const m = CALLER.exec(arn);
+  if (!m || m[1] !== process.env.ACCOUNT_ID) return { denied: 'caller', caller: arnShape(arn) };
+  const key = m[2];
+  for (let retries = 0; ; retries++) {
+    const record = await findMicrovm(key);
+    if (record && NAME.test(record.user ?? '') && SUB.test(record.sub ?? '')) return { record, key, retries };
+    if (retries >= 5) return { denied: 'no-record', key, retries };
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+}
+
 // KVS の書き込み。ETag はストア全体で 1 つなので、合わなければ読み直して書き直す
 let etag;
 export async function updateKvs({ puts = [], deletes = [] }) {

@@ -17,7 +17,7 @@ import {
 } from 'aws-cdk-lib';
 import type { StackProps } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
-import { BROKER_URL_PARAMETER, WORKSPACE_CONFIG_PARAMETER } from './workspace-stack.ts';
+import { BROKER_URL_PARAMETER, MCP_RELAY_URL_PARAMETER, WORKSPACE_CONFIG_PARAMETER } from './workspace-stack.ts';
 
 export interface EdgeStackProps extends StackProps {
   readonly imageArn: string;
@@ -526,6 +526,34 @@ export class EdgeStack extends Stack {
         actions: ['lambda:InvokeFunctionUrl', 'lambda:InvokeFunction'],
         resources: [broker.functionArn],
       }));
+      // ---- GitHub MCP の中継（実験 11）。仲介と同じく、実行ロールの SigV4 だけを受け、セッション名で利用者を決める。
+      //      本人のトークンを付けて GitHub MCP に送り、許可リストのツールだけを通す
+      const relayLogs = new logs.LogGroup(this, 'McpRelayLogs', {
+        logGroupName: '/gekko16/edge/mcp-relay', retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+      });
+      const relay = new lambda.Function(this, 'McpRelay', {
+        ...common, functionName: 'gekko16-mcp-relay', handler: 'mcp-relay.handler', timeout: Duration.seconds(30),
+        logGroup: relayLogs, environment: { ...common.environment, ACCOUNT_ID: Aws.ACCOUNT_ID },
+      });
+      relay.addToRolePolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [param(CONFIG_PARAMETER)] }));
+      microvmsTable.grantReadData(relay);
+      for (const st of identityStatements) relay.addToRolePolicy(st);
+      const relayUrl = relay.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
+      new ssm.StringParameter(this, 'McpRelayUrl', {
+        parameterName: MCP_RELAY_URL_PARAMETER,
+        description: 'gekko16: the URL of the GitHub MCP relay',
+        stringValue: relayUrl.url,
+      });
+      execRole.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ['lambda:InvokeFunctionUrl', 'lambda:InvokeFunction'],
+        resources: [relay.functionArn],
+      }));
+      // AgentCore Gateway を前に置く試験（A）。Gateway は試験の間だけ CDK の外で作るので、アカウントの Gateway に許す
+      execRole.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ['bedrock-agentcore:InvokeGateway'],
+        resources: [ac('gateway/*')],
+      }));
+
       new ssm.StringParameter(this, 'BrokerUrl', {
         parameterName: BROKER_URL_PARAMETER,
         description: 'gekko16: the URL where the workspace gets its GitHub token and EFS credentials',
