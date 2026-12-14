@@ -33,7 +33,9 @@ const AZ = 'ap-northeast-1a';
 // Bedrock（bedrock-runtime.ap-northeast-1.amazonaws.com）は *.amazonaws.com に含まれる。
 // *.lambda-url... は、GitHub のトークンの仲介（Gekko16Edge の関数 URL）のため。ホスト名は Edge のデプロイで決まるので、
 // ワイルドカードで許す。Box の中の AI は Box の許可リストに縛られるので、AI から届く先は増えない（実験 10）
-const ALLOWED_DOMAINS = ['github.com', 'api.github.com', '*.amazonaws.com', '*.lambda-url.ap-northeast-1.on.aws'];
+// api.githubcopilot.com と、その CNAME の行き先（glb-…github.com）は、リモートの GitHub MCP の試験のため。
+// DNS Firewall は CNAME の行き先も判定する（実験 11 の手順 1。経路が決まったら見直す）
+const ALLOWED_DOMAINS = ['github.com', 'api.github.com', '*.amazonaws.com', '*.lambda-url.ap-northeast-1.on.aws', 'api.githubcopilot.com', 'glb-db52c2cf8be544.github.com'];
 // 推論のモデル。日本国内（東京と大阪）だけで推論する推論プロファイル。費用を抑えるため Haiku だけを許す
 const BEDROCK_PROFILE = 'jp.anthropic.claude-haiku-4-5-20251001-v1:0';
 const BEDROCK_MODEL = 'anthropic.claude-haiku-4-5-20251001-v1:0';
