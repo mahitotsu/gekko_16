@@ -60,10 +60,10 @@ function setupTile(setup, setupAt = '') {
 // user: ログインしていなければ null。hasWorkspace: 作業環境が割り当てられているか。
 // setup: 初期化の状態（none / running / stale / ready / error）。stale は、初期化中のまま 5 分を過ぎたもの。running: いま動いているか。
 // fresh: ログインの直後か。直後は、セッションがまだ CloudFront のエッジに届いていないことがあるので、
-// /code/ と /about/ へは直接送らず、通るまで試してから移る画面（起動待ち、/_gekko16/ready）を通す
+// /code/ へは直接送らず、通るまで試してから移る画面（起動待ち、/_gekko16/start）を通す。紹介ページ（/about/）は公開なので待たない
 export function landing(user, { hasWorkspace = false, setup = 'none', setupAt = '', running = false, fresh = false } = {}) {
   if (!user) {
-    return { main: `<div class="home">${banner('<a class="button" href="/_gekko16/login">ログインする</a>')}</div>` };
+    return { main: `<div class="home">${banner('<a class="button" href="/_gekko16/login">ログインする</a><a href="/about/">gekko_16 の紹介を読む</a>')}</div>` };
   }
   const ready = hasWorkspace && setup === 'ready';
   const code = hasWorkspace && !ready
@@ -79,7 +79,7 @@ export function landing(user, { hasWorkspace = false, setup = 'none', setupAt = 
     main: `<div class="home">${banner()}
 <div class="welcome"><h2 id="greet" data-user="${escapeHtml(user)}">こんにちは、${escapeHtml(user)} さん</h2>
 <p class="muted">今日も、ゆっくり始めましょう。</p></div>
-<div class="tiles">${code}${keys}${tile(fresh ? '/_gekko16/ready' : '/about/', 'gekko_16 の紹介', 'AI に任せても安心な理由と、ある開発者の 1 日。')}</div></div>`,
+<div class="tiles">${code}${keys}${tile('/about/', 'gekko_16 の紹介', 'AI に任せても安心な理由と、ある開発者の 1 日。')}</div></div>`,
     nav: `<span>${escapeHtml(user)} さん</span><a href="/_gekko16/logout">ログアウト</a>`,
     script: GREET_SCRIPT + (hasWorkspace && setup === 'running' ? SETUP_SCRIPT : ''),
   };

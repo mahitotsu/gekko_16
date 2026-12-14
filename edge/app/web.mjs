@@ -1,7 +1,7 @@
 // 画面の Lambda（CloudFront の /_gekko16/* から、OAC 付きの関数 URL で呼ばれる）。
 //   /                   … トップページ（ログインしていなくても開ける）。開発環境、鍵の登録、紹介ページへ
 //   /about              … /about/ へ送る。/about/* は S3 の紹介ページで、この Lambda は通らない
-//   /_gekko16/login     … Cognito のログインへ送る（認可コードと PKCE）。?next=settings|code|about で戻り先を決める
+//   /_gekko16/login     … Cognito のログインへ送る（認可コードと PKCE）。?next=settings|code で戻り先を決める
 //   /_gekko16/callback  … ID トークンを確かめ、セッションのクッキーを付ける
 //   /_gekko16/relogin   … Cognito のセッションを消してから、ログインへ戻す（ログインに失敗したときの「もう一度ログインする」）
 //   /_gekko16/setup     … 作業環境の初期化（POST だけ）。SQS に「初期化」を入れるだけで、アクセスポイントはワーカーが作る
@@ -31,12 +31,11 @@ const LOGIN_COOKIE = 'gekko16a';
 // 以前の版が付けていた ID トークンのクッキー。ログアウトで消すためだけに名前を残す
 const ID_COOKIE = 'gekko16i';
 // ログインの後の戻り先。state の末尾に印を付けて運ぶ（印のないときはトップページ）
-// /code/ と /about/ は Edge の関数がセッションを KVS で確かめる。KVS の書き込みがエッジに届くまで数秒から 1 分ほどかかるので、
-// ログインの直後は直接送らず、通るまで試してから移る画面（起動待ち、/_gekko16/ready）を通す
+// /code/ は Edge の関数がセッションを KVS で確かめる。KVS の書き込みがエッジに届くまで数秒から 1 分ほどかかるので、
+// ログインの直後は直接送らず、通るまで試してから移る画面（起動待ち、/_gekko16/start）を通す
 const BACK = {
   settings: { mark: '~s', to: '/_gekko16/settings' },
   code: { mark: '~c', to: '/_gekko16/start' },
-  about: { mark: '~a', to: '/_gekko16/ready' },
 };
 const sqs = new SQSClient({});
 const secrets = new SecretsManagerClient({});
@@ -273,32 +272,6 @@ function unavailable() {
   { script: UNAVAILABLE_SCRIPT });
 }
 
-// ログインの直後に紹介ページへ移る前の待ち。/about/ が通る（エッジにセッションが届いた）まで試してから移る。
-// 見た目は起動待ちの画面にそろえ、何を待っているかと経過の秒数を出す
-const READY_SCRIPT = `
-const started = Date.now();
-async function tick() {
-  document.getElementById('msg').textContent = Math.round((Date.now() - started) / 1000) + ' 秒';
-  try {
-    const r = await fetch('/about/', { redirect: 'manual', cache: 'no-store' });
-    if (r.type !== 'opaqueredirect' && r.ok) { location.replace('/about/'); return; }
-  } catch (e) {}
-  setTimeout(tick, 2000);
-}
-tick();`;
-
-function ready() {
-  const main = `<div class="wait">
-<div class="hero">${gecko('alive', 130)}</div>
-<h1>紹介ページを用意しています</h1>
-<p class="muted">ログインの情報が、近くの配信拠点に届くのを待っています。<br>通常は数秒から 1 分ほどで切り替わります。</p>
-<p id="msg" class="muted" style="font-size:13px" role="status">0 秒</p></div>`;
-  return page('紹介ページを用意しています', main, {
-    script: READY_SCRIPT,
-    footer: '<nav><a href="/">トップページへ</a><a href="/_gekko16/logout">ログアウト</a></nav>',
-  });
-}
-
 async function status(user) {
   const item = await getUser(user);
   return json(200, { phase: item?.vm?.phase ?? 'starting', setup: setupStateOf(item) });
@@ -393,7 +366,7 @@ async function githubCallback(user, event) {
   return redirect('/_gekko16/settings?linked=1');
 }
 
-// セッションを作ってから、この時間の間は「ログインの直後」とみなし、/code/ と /about/ へは待ちの画面を通す。
+// セッションを作ってから、この時間の間は「ログインの直後」とみなし、/code/ へは起動待ちの画面を通す。
 // KVS の書き込みがエッジに届くまでの時間（実験 6 で 10〜60 秒）に、余裕を足した値
 const FRESH_MS = 90 * 1000;
 
@@ -472,7 +445,6 @@ export async function handler(event) {
     }
     if (path === '/_gekko16/github/connect') return await githubConnect(user);
     if (path === RETURN_PATH) return await githubCallback(user, event);
-    if (path === '/_gekko16/ready') return ready();
     if (path === '/_gekko16/logout') return await logout(event, user);
     return { statusCode: 404, headers: { 'content-type': 'text/plain' }, body: 'not found' };
   } catch (e) {

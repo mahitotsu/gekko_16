@@ -160,7 +160,7 @@ node edge/admin-user.mjs add <名前> <メール>
 3. 入口のスタックをデプロイする。ロゴと CSS は、カスタムリソースが `SetUICustomization` で設定する。
 
 ### 紹介ページを直す
-紹介ページ（`/about/`）は静的なページで、S3 から配る。ログインした人だけが見られる（`/about/*` に付けた CloudFront の関数 [site-auth.js](site-auth.js) が、セッションのクッキーを確かめる）。
+紹介ページ（`/about/`）は静的なページで、S3 から配る。公開のページで、ログインしなくても見られる。社外の人に見せられない内容は書かない。
 
 1. 本文は [site/about.mjs](site/about.mjs) にある。表の中身は [PRFAQ](../docs/prfaq.md)、開いて読む技術の項目は [設計書](../docs/design.md) から取り、確かめた事実の範囲を超えて書かない。
 2. 静的な HTML に書き出す。書き出した `site/public/` もコミットする。構成図とシーケンス図は、`about.mjs` の `FIGURES` に挙げたものを、`docs/figures/` から `site/public/about/assets/` に写す。図を直したときも、書き出し直す。

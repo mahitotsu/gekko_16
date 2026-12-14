@@ -229,11 +229,11 @@ export class EdgeStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
-    const siteAuth = new cloudfront.Function(this, 'SiteAuth', {
-      functionName: 'gekko16-site-auth',
+    // 紹介ページは公開。/ で終わる URL に index.html を足すだけの関数（KVS は読まない）
+    const siteIndex = new cloudfront.Function(this, 'SiteIndex', {
+      functionName: 'gekko16-site-index',
       runtime: cloudfront.FunctionRuntime.JS_2_0,
-      code: cloudfront.FunctionCode.fromFile({ filePath: path.join(ROOT, 'site-auth.js') }),
-      keyValueStore: kvs,
+      code: cloudfront.FunctionCode.fromFile({ filePath: path.join(ROOT, 'site-index.js') }),
     });
     // 画面の Lambda のページと同じ方針の CSP。同じサイトの画像と動画（デモの録画など）だけを許す
     const siteHeaders = new cloudfront.ResponseHeadersPolicy(this, 'SiteHeaders', {
@@ -248,7 +248,8 @@ export class EdgeStack extends Stack {
       },
     });
 
-    // 振り分け: /code/* は VS Code（本人の MicroVM）、/about/* は S3 の静的なページ。それ以外（案内 /、/_gekko16/*）は画面の Lambda
+    // 振り分け: /code/* は VS Code（本人の MicroVM）、/about/* は S3 の静的なページ（公開。ログインは要らない）。
+    // それ以外（案内 /、/_gekko16/*）は画面の Lambda
     const webOrigin = origins.FunctionUrlOrigin.withOriginAccessControl(webUrl);
     const toWeb = {
       origin: webOrigin,
@@ -277,7 +278,7 @@ export class EdgeStack extends Stack {
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
           responseHeadersPolicy: siteHeaders,
-          functionAssociations: [{ function: siteAuth, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
+          functionAssociations: [{ function: siteIndex, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
         },
       },
       // MicroVM が予定外に終わると、KVS の行き先は次の更新（最長 45 分後）まで古いまま残り、中継が 5xx になる。

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 915 418" width="915" height="418" role="img" aria-labelledby="t d">
-<title id="t">入口の仕組み</title><desc id="d">開発者の要求は CloudFront に届く。トップページ（/）と /_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。VS Code（/code/）の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。紹介（/about/）の要求は、別の関数がクッキーを確かめてから、S3 の静的なページを返す。</desc>
+<title id="t">入口の仕組み</title><desc id="d">開発者の要求は CloudFront に届く。トップページ（/）と /_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。VS Code（/code/）の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。紹介（/about/）の要求は、セッションを確かめずに、S3 の静的なページを返す（公開。ログインは要らない）。</desc>
 <style>
   svg { font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
   .bg { fill: #fcfcfb; } .ink { fill: #0b0b0b; } .ink2 { fill: #52514e; } .ink3 { fill: #898781; } .grid { stroke: #e1e0d9; stroke-width: 1; } .axis { stroke: #c3c2b7; stroke-width: 1; }

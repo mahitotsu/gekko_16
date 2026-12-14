@@ -1,6 +1,6 @@
 // 紹介ページ（/about/）の本文。表の中身は docs/prfaq.md、技術の項目は docs/design.md から取る。確かめた事実の範囲を超えて書かない。
 // PRFAQ や設計書を直したら、ここも直す。図は docs/figures の SVG を、build.mjs が assets/ に写して使う。
-// build.mjs が静的な HTML に書き出し、CDK が S3 に配る。ログインの確かめは CloudFront の関数（edge/site-auth.js）が行う。
+// build.mjs が静的な HTML に書き出し、CDK が S3 に配る。公開のページで、ログインは要らない。
 import { gecko } from '../app/ui.mjs';
 
 // 紹介ページで使う図。build.mjs がこの一覧のファイルを docs/figures から写す
@@ -265,5 +265,5 @@ ${GUARD}
 <p>ここまで読んでいただき、ありがとうございました。</p>
 <a class="button" href="/">トップページへ</a></section>
 </div></div>`;
-  return { main, script: SCRIPT, nav: '<a href="/_gekko16/logout">ログアウト</a>' };
+  return { main, script: SCRIPT, nav: '<a href="/">トップページへ</a>' };
 }

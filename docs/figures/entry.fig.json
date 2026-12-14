@@ -1,7 +1,7 @@
 {
   "kind": "grid",
   "title": "入口の仕組み",
-  "desc": "開発者の要求は CloudFront に届く。トップページ（/）と /_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。VS Code（/code/）の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。紹介（/about/）の要求は、別の関数がクッキーを確かめてから、S3 の静的なページを返す。",
+  "desc": "開発者の要求は CloudFront に届く。トップページ（/）と /_gekko16/ の要求は画面の Lambda が受け、Cognito でログインさせ、起動の指示を SQS FIFO に入れる。ワーカーの Lambda が MicroVM を起動か再開し、トークンを発行して KeyValueStore に書く。EventBridge Scheduler の予約で、45 分ごとにワーカーがトークンを更新する。VS Code（/code/）の要求は CloudFront Functions が受け、署名付きのクッキーで利用者を決め、KeyValueStore から本人の行き先とトークンを引いて、MicroVM に中継する。紹介（/about/）の要求は、セッションを確かめずに、S3 の静的なページを返す（公開。ログインは要らない）。",
   "nodes": [
     {
       "id": "cog",
